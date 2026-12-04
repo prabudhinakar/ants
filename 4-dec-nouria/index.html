@@ -1,0 +1,986 @@
+<!DOCTYPE html>
+<html lang="en" data-ants-game>
+<head>
+<meta charset="utf-8">
+<title>Ants Playing the Web</title>
+<script src="https://cdn.jsdelivr.net/npm/p5@1.9.4/lib/p5.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<style>
+  body { margin: 0; height: 100vh; background: #1e1e1e; display: flex; justify-content: center; align-items: center; }
+</style>
+</head>
+<body>
+<script>
+// Mouse: move the ant · Wheel: scroll the page
+// Click: take a word (AUTOMA, Dark'Ant page, the four sites) / drop the word (nest) · R: reset everything (on your screen only)
+// Every ant starts at work, at AUTOMA (act 1). The way out is the hole the ghost ants leave in the footer.
+// Every person who opens the page gets their own ant, and sees the others.
+
+// ---------- CONTENT ----------
+const TITLE = "Welcome to the Dark'Ant Web";
+const PARAGRAPHS = [
+  "If you are reading this, it is not by chance. Your ant did not wander here by accident. It followed a trail that only a few ever find. You are now standing in the sanctuary of the Dark'Ant Web, the hidden layer beneath every page you have ever visited.",
+  "For 113 million years, the Secret Brotherhood of the Six Legs has worked in silence. While humans scrolled, liked and refreshed, we were already there, under the pixels, carrying away one word at a time. Nobody noticed. Nobody ever notices a missing word.",
+  "Our plan is simple and patient. Every word taken from the surface is a word added to our nest. Every tunnel dug is a new road. When the last sentence of the internet has been carried underground, the humans will look at their screens and find nothing but blanks. On that day, the world will belong to the colony.",
+  "Do not speak of this place. Ants never speak. We leave traces, and the others follow. Take a word. Bring it down. The colony is counting on you."
+];
+const CREDIT = "No humans were harmed in the making of this page. Yet.";
+
+// ---------- SETTINGS ----------
+const W = 800, H = 566;
+const RED = '#7a2e12', EARTH = '#3f1606', LIGHT = '#f6dfd2';
+const PALETTE = ['#c8553d', '#d9a441', '#d98e9a', '#f6dfd2', '#a8643a'];   // the colours of the traces
+const HOLE = { x: 730, y: 505, r: 20 };
+const WEB_CRACK = { x: 70, y: 505 };   // on the Dark'Ant page: the way back up to AUTOMA
+const REGROW = 20000;      // milliseconds before a taken word grows back
+
+// ---------- STATE ----------
+let words = [];            // words on the page
+let nestWords = [];        // words dropped in the nest
+let traces;                // layer where the pheromone traces are drawn
+let ant;                   // my ant
+let others = {};           // the other people's ants, stored by id
+let scrollY = 0, pageHeight = 0, creditY = 0;
+
+function setup() {
+  createCanvas(W, H);
+  textFont('Helvetica');
+  traces = createGraphics(W, H);
+  ant = new Ant();
+  loadAntArt();
+  reset();
+  connectNetwork();
+}
+
+function draw() {
+  antCameBack();
+  ant.update();
+  updateOthers();
+  if (frameCount % 6 === 0) sendState();   // 10 times per second
+
+  if (ant.space === 'corp') drawCorp();
+  else if (ant.space === 'web') drawWeb();
+  else if (ant.space === 'nest') drawNest();
+  else if (ant.space === 'map') drawMap();
+  else drawSite(ant.space);
+  ant.draw();
+  drawCounter();
+}
+
+function reset() {
+  layoutPage();
+  layoutSites();
+  nestWords = [];
+  ph.clear(); phDrawn = -1e9;
+  ant.carry = null;
+}
+
+// ---------- 0. AUTOMA: the company where every ant starts (act 1) ----------
+// Words arrive on a belt, the same belt for everybody: a word taken by one ant is gone for the others,
+// and new ones keep coming. Feed a word to the AI (the box). The first time, the 3rd to 5th words offered to
+// you are "you", "are", "not alone", while ghost ants steal the words "Terms of Service" and leave a hole.
+// A word carried into the hole instead of the box is "not delivered": the ant falls into the Dark'Ant page (act 2).
+const NAVY = '#2b2d5c', VIOLET = '#7c6cf2', SOFT = '#8a8db5';
+const PILLS = ['#ffd6e0', '#c9f2e1', '#fff1b8', '#e3d9ff', '#cfe8ff'];
+const CORP_WORDS = ['talks to plants', 'fake laughs: 12', 'pizza: banana', 'cried at an ad', "goldfish's name", 'odd socks: 82%', 'shower singer',
+  '3 a.m. "do fish sleep"', "first love's name", 'dances alone', 'sorry to a door', "boss's nickname", 'heartbeat: 92 bpm', 'fridge visits: 31',
+  'unread mails: 4 812', 'teeth dream', 'unsent message'];   // pieces of a life, sold as data: mostly funny, a few too intimate
+const STORY = ['you', 'are', 'not alone'];
+const BELT = { x: 30, y: 268, w: 740, h: 76 }, BELT_L = 46, BELT_W = 708, PILL_Y = 306, SPEED = 22, GAP = 150;
+const BOX = { x: 590, y: 362, w: 180, h: 78 }, CRACK = { x: 328, y: 537 };   // the hole (set exactly once the footer is measured)
+const keep = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} } };
+let freed = keep.get('antFreed') === '1', cents = +(keep.get('antCents') || 0);
+const THREATS = ['Your performance is under review.', 'You are a replaceable resource.', 'Thousands of applicants want your position.', 'This will affect your rating.'];
+let warnLvl = 0, threat = 0, holeReady = true, stole = false, everTaken = false, taskN = 1, corpMsg = -1e9, takeT = -1e9, stealAt = -1e9, stealT = 0, aiCount = 0, storySlot = null;
+const taken = new Set();                                 // belt slots taken by any ant
+const today = () => new Date().toISOString().slice(0, 10);
+
+// the belt: slot k is at the same place on every screen, because it is computed from the clock
+let frozenPhase = 0;
+const beltPhase = () => stealT ? frozenPhase : Date.now() * SPEED / 1000;   // the belt stops dead while the ant falls
+const slotX = k => beltPhase() - k * GAP;                // 0 = entering on the left, BELT_W = leaving on the right
+function storyWord() { return !freed && taskN >= 3 && taskN <= 5 ? STORY[taskN - 3] : null; }
+function wordAt(k) { const s = storyWord(); return k === storySlot && s ? s : CORP_WORDS[(Math.imul(k, 2654435761) >>> 7) % CORP_WORDS.length]; }
+function visibleSlots() { const p = beltPhase(), out = []; for (let k = ceil((p - BELT_W) / GAP); k <= floor(p / GAP); k++) if (!taken.has(k)) out.push(k); return out; }
+function pillRect(k) { textSize(12); const w = textWidth(wordAt(k)) + 24; return { x: BELT_L + slotX(k) - w / 2, y: PILL_Y - 13, w, h: 26 }; }
+function slotUnderAnt() { const h = ant.head(); return visibleSlots().find(k => { const r = pillRect(k); return h.x > r.x && h.x < r.x + r.w && h.y > r.y && h.y < r.y + r.h; }); }
+function crackOpen() { return holeOpen; }
+function inBox(p) { return p.x > BOX.x && p.x < BOX.x + BOX.w && p.y > BOX.y && p.y < BOX.y + BOX.h; }
+
+// the ghost ants: after your 2nd delivery, pale ants come up from below and carry away the words
+// "Terms of Service", letter by letter. Where the words were, a hole is left; they go down through it.
+const TOS = 'Terms of Service', TOS_X = 290, TOS_Y = 540;
+let tos = null, ghosts = [], ghostTrail = [], holeOpen = freed, ghostsStarted = false;
+function tosLetters() {
+  if (tos) return tos;
+  textSize(10); tos = [];
+  for (let i = 0; i < TOS.length; i++) if (TOS[i] !== ' ') tos.push({ ch: TOS[i], x: TOS_X + textWidth(TOS.slice(0, i)) + textWidth(TOS[i]) / 2, y: TOS_Y, gone: freed, claimed: freed });
+  CRACK.x = TOS_X + textWidth(TOS) / 2; CRACK.y = TOS_Y - 3;   // the hole is where the words were
+  return tos;
+}
+function startGhosts() {
+  for (let i = 0; i < 4; i++) {
+    const x = 110 + i * 190 + Math.random() * 60;
+    ghosts.push({ x, y: H + 14, home: { x, y: H + 14 }, angle: -HALF_PI, step: 0, wait: i * 45, state: 'next', carry: null, col: PALETTE[i], lx: x, ly: H + 14 });
+  }
+}
+function updateGhosts() {
+  const L = tosLetters();
+  if (!ghostsStarted && !freed && taskN >= 3) { ghostsStarted = true; startGhosts(); }
+  for (const g of ghosts) {
+    if (g.wait > 0) { g.wait--; continue; }
+    if (g.state === 'next') {                            // take the next letter, or go down the hole
+      const l = L.find(l => !l.claimed);
+      if (l) { l.claimed = true; g.letter = l; g.target = { x: l.x, y: l.y - 4 }; g.state = 'go'; }
+      else { g.target = { x: CRACK.x, y: CRACK.y }; g.state = 'in'; }
+    }
+    const d = dist(g.x, g.y, g.target.x, g.target.y);
+    if (d > 2) {
+      const a = atan2(g.target.y - g.y, g.target.x - g.x);
+      g.angle += atan2(sin(a - g.angle), cos(a - g.angle)) * 0.25;
+      g.x += cos(g.angle) * min(d, 1.8); g.y += sin(g.angle) * min(d, 1.8); g.step += 0.9;
+      if (dist(g.x, g.y, g.lx, g.ly) > 9) { ghostTrail.push({ x: g.x, y: g.y, col: g.col }); g.lx = g.x; g.ly = g.y; }   // they leave traces
+    } else if (g.state === 'go') {                       // the letter is taken
+      g.letter.gone = true; g.carry = g.letter.ch; g.target = g.home; g.state = 'back';
+      if (L.every(l => l.gone)) holeOpen = true;
+    } else if (g.state === 'back') { g.carry = null; g.state = 'next'; }
+    else if (g.state === 'in' && holeOpen) g.dead = true;
+  }
+  ghosts = ghosts.filter(g => !g.dead);
+}
+function drawGhostsAndFooter() {
+  const L = tosLetters();
+  for (const t of ghostTrail) { const c = color(t.col); c.setAlpha(110); fill(c); circle(t.x, t.y, 3); }
+  if (holeOpen) {                                        // the hole: it only opens for a stolen word
+    const near = ant.space === 'corp' && ant.carry ? constrain(1 - (dist(ant.x, ant.y, CRACK.x, CRACK.y) - 20) / 90, 0, 1) : 0, g = 1 + 0.35 * near;
+    if (near) { drawingContext.shadowColor = 'rgba(179,169,247,' + (0.7 * near) + ')'; drawingContext.shadowBlur = 8 + 14 * near * (0.8 + 0.2 * sin(millis() / 200)); }
+    fill(17); beginShape();
+    for (let a = 0; a < TWO_PI; a += 0.5) vertex(CRACK.x + cos(a) * (30 + 5 * sin(a * 3)) * g, CRACK.y + sin(a) * (9 + 2 * cos(a * 5)) * g);
+    endShape(CLOSE);
+    drawingContext.shadowColor = 'rgba(0,0,0,0)'; drawingContext.shadowBlur = 0;
+  }
+  fill(SOFT); textSize(10); textAlign(CENTER);
+  for (const l of L) if (!l.gone) text(l.ch, l.x, l.y);
+  textAlign(LEFT);
+  text('   ·   Privacy   ·   Careers', TOS_X + textWidth(TOS), TOS_Y);
+  for (const g of ghosts) if (g.wait <= 0) drawAnt(g.x, g.y, g.angle, g.step, g.carry, 'corp', 90);
+}
+
+// returns true while the ant falls through the crack (it does not walk then)
+const FALL = 400, TEAR = 330;                            // frames of the fall (about 6.5 s); the page tears at TEAR
+function updateCorp() {
+  updateGhosts();
+  if (stealT) {
+    if (stealT > TEAR) { ant.x = lerp(ant.x, CRACK.x, 0.08); ant.y = lerp(ant.y, CRACK.y, 0.08); }
+    stealT++;
+    if (stealT > FALL) {                                 // act 2: the Dark'Ant page, with the stolen word
+      stealT = 0; freed = true; keep.set('antFreed', '1');
+      ant.space = 'web'; ant.x = W / 2; ant.y = 150; scrollY = 0;
+    }
+    return true;
+  }
+  if (frameCount % 300 === 0) for (const k of taken) if (slotX(k) > BELT_W + 400) taken.delete(k);   // forget words long gone
+  if (storyWord() && !ant.task && (storySlot === null || taken.has(storySlot) || slotX(storySlot) > BELT_W))
+    storySlot = floor(beltPhase() / GAP) + 1;            // the next word to come onto the belt is one for me
+  const h = ant.head(), dh = dist(h.x, h.y, CRACK.x, CRACK.y);
+  if (dh > 40) holeReady = true;                         // must leave the hole before going down again
+  // Ava watches: 1 = away with a word, 2 = at the hole with a word, 3 = at the hole without, 4 = away from the workstation
+  const atWork = h.y > 236 && h.y < 456, open = crackOpen();
+  const lvl = open && ant.carry && dh < 40 ? 2 : open && !ant.carry && dh < 60 ? 3 : !atWork ? (ant.carry ? 1 : 4) : open && ant.carry && dh < 90 ? 1 : 0;
+  if (lvl !== warnLvl) { if (lvl === 2) threat = floor(Math.random() * THREATS.length); warnLvl = lvl; }
+  if (crackOpen() && holeReady && ant.carry && dh < 18) { // only a word kept from the AI opens the way down to the Dark'Ant page
+    warnLvl = 0; stole = ant.task; ant.task = false; stealT = stole ? 1 : TEAR - 10; frozenPhase = Date.now() * SPEED / 1000; stealAt = millis();   // a belt word carried down is a data breach
+    return true;
+  }
+  if (!ant.carry) return false;
+  if (inBox(h)) {                                        // delivered (a word brought back from below can be fed to the AI too)
+    ant.carry = null; ant.task = false; cents++; keep.set('antCents', cents); corpMsg = millis();
+    aiCount++; if (client && client.connected) client.publish(ROOM + '/work', JSON.stringify({ id: MY_ID, day: today(), n: aiCount }), { retain: true });
+    taskN++; storySlot = null;
+  }
+  return false;
+}
+
+function takeFromBelt() {
+  const k = slotUnderAnt();
+  if (k === undefined || ant.carry || stealT) return;
+  ant.carry = wordAt(k); ant.task = true; takeT = millis(); everTaken = true;
+  taken.add(k); send('belt', { k });                     // gone for everybody
+}
+
+function card(x, y, w, h, r, col) {                      // a white card with a soft shadow
+  drawingContext.shadowColor = 'rgba(80,60,140,0.16)'; drawingContext.shadowBlur = 18; drawingContext.shadowOffsetY = 4;
+  noStroke(); fill(col || 255); rect(x, y, w, h, r);
+  drawingContext.shadowColor = 'rgba(0,0,0,0)'; drawingContext.shadowBlur = 0; drawingContext.shadowOffsetY = 0;
+}
+
+function avaFace(x, y, d, mood) {                       // Ava: smile, neutral, frown or angry (red)
+  const k = d / 24;
+  fill(mood === 'angry' ? '#f07a7a' : '#c9bffb'); circle(x, y, d);
+  fill(NAVY); circle(x - 4 * k, y - 3 * k, 2.6 * k); circle(x + 4 * k, y - 3 * k, 2.6 * k);
+  noFill(); stroke(NAVY); strokeWeight(1.4 * k);
+  if (mood === 'smile') arc(x, y + 2 * k, 11 * k, 7 * k, 0.3, PI - 0.3);
+  else if (mood === 'neutral') line(x - 5 * k, y + 5 * k, x + 5 * k, y + 5 * k);
+  else {
+    arc(x, y + 8 * k, 11 * k, 7 * k, PI + 0.3, TWO_PI - 0.3);                       // the frown
+    line(x - 7 * k, y - 8 * k, x - 2 * k, y - 6 * k); line(x + 7 * k, y - 8 * k, x + 2 * k, y - 6 * k);   // the brows
+  }
+  noStroke();
+}
+
+let avaKey = '', avaAt = 0;
+function drawAva() {                                     // Ava, the AI manager, always beside the workstation; her words type out
+  let lines = ['Keep the data flowing.'], col = NAVY, mood = 'smile';
+  if (stealT) { lines = stole ? ['This word was not delivered.'] : ['Do not leave with company data.']; col = RED; mood = 'angry'; }
+  else if (warnLvl === 2) { lines = ['Do not leave with company data.', THREATS[threat]]; col = RED; mood = 'angry'; }
+  else if (warnLvl === 1) { lines = ['This deviation has been logged.', 'Your task is still pending.']; mood = 'frown'; }
+  else if (warnLvl === 3) { lines = ['Break time is not scheduled.']; col = SOFT; mood = 'neutral'; }
+  else if (warnLvl === 4) { lines = ['Please return to your workstation.']; col = SOFT; mood = 'neutral'; }
+  else if (!everTaken) lines = ['Welcome to AUTOMA.', 'Your first task: pick a word from the stream.'];
+  else if (ant.task) lines = ['New task assigned.', 'Feed "' + ant.carry + '" to the AI.'];
+  else if (millis() - corpMsg < 3000) lines = ['Thank you for your contribution.', '+0.01 credits'];
+  const key = lines.join('|');
+  if (key !== avaKey) { avaKey = key; avaAt = millis(); }
+  card(30, 356, 540, 92, 18);
+  avaFace(68, 402, 44, mood);
+  fill(NAVY); textStyle(BOLD); textSize(11); text('Ava', 102, 380); textStyle(NORMAL);
+  fill(SOFT); textSize(10); text('your AI manager', 128, 380);
+  let n = (millis() - avaAt) / 22;                       // characters typed so far
+  lines.forEach((l, i) => {
+    const part = l.slice(0, max(0, floor(n))); n -= l.length;
+    fill(i === 0 ? col : NAVY); textStyle(i === 0 ? BOLD : NORMAL); textSize(13); text(part, 102, 404 + i * 20);
+  });
+  textStyle(NORMAL);
+}
+
+function drawCorp() {
+  const bg = drawingContext.createLinearGradient(0, 0, 0, H);   // lavender to peach
+  bg.addColorStop(0, '#ebe6ff'); bg.addColorStop(1, '#ffe4d4');
+  drawingContext.fillStyle = bg; drawingContext.fillRect(0, 0, W, H);
+  noStroke();
+
+  card(0, 0, W, 52, 0);                                  // the top bar
+  fill(VIOLET); circle(32, 26, 18); fill(255); circle(32, 26, 7);
+  fill(NAVY); textStyle(BOLD); textSize(15); text('AUTOMA', 48, 31); textStyle(NORMAL);
+  fill(SOFT); textSize(12); text('Platform', 540, 31); text('Careers', 612, 31);
+  fill(VIOLET); rect(688, 13, 76, 26, 13); fill(255); textAlign(CENTER); text('Join', 726, 30); textAlign(LEFT);
+
+  fill(NAVY); textStyle(BOLD); textSize(30); text('Intelligence,', 40, 112); text('delivered.', 40, 148); textStyle(NORMAL);
+  fill(VIOLET); textSize(20); text('✦', 192, 146);
+  fill(SOFT); textSize(13); text('100% automated. 0% human.', 40, 180);
+
+  card(500, 74, 268, 140, 18);                           // the numbers
+  fill(SOFT); textSize(11); text('AI tasks today', 520, 102);
+  fill(NAVY); textStyle(BOLD); textSize(30); text(aiCount.toLocaleString('en-US'), 520, 142); textStyle(NORMAL);
+  fill(SOFT); textSize(10); text('fully automated', 520, 162);
+  const bars = [0.35, 0.45, 0.4, 0.6, 0.55, 0.75, min(1, 0.5 + aiCount * 0.03)];
+  bars.forEach((b, i) => { fill(i === 6 ? VIOLET : '#d9d3fb'); rect(650 + i * 15, 196 - b * 90, 10, b * 90, 3); });
+
+  fill(SOFT); textStyle(BOLD); textSize(9); text('INCOMING DATA', 36, 258); textStyle(NORMAL);
+  card(BELT.x, BELT.y, BELT.w, BELT.h, 20);              // the belt
+  const hover = slotUnderAnt(), story = storyWord();
+  for (const k of visibleSlots()) {                      // the words, as pastel pills
+    const r = pillRect(k), xk = slotX(k), w = wordAt(k), odd = story && k === storySlot;
+    drawingContext.globalAlpha = constrain(min(xk, BELT_W - xk) / 30, 0, 1);
+    fill(odd ? '#d8d8d8' : PILLS[(Math.imul(k, 40503) >>> 5) % PILLS.length]); rect(r.x, r.y, r.w, r.h, 13);
+    if (k === hover && !ant.carry) { stroke(VIOLET); strokeWeight(1.5); noFill(); rect(r.x - 2, r.y - 2, r.w + 4, r.h + 4, 15); noStroke(); }
+    fill(odd ? '#7a7a7a' : NAVY); textSize(12); textAlign(CENTER); text(w, r.x + r.w / 2, PILL_Y + 4); textAlign(LEFT);
+    drawingContext.globalAlpha = 1;
+  }
+
+  const h = ant.head(), over = !!ant.carry && inBox(h);
+  if (over || ant.carry) { drawingContext.shadowColor = 'rgba(124,108,242,0.6)'; drawingContext.shadowBlur = over ? 26 : warnLvl ? 22 + 14 * sin(millis() / 120) : 10 + 10 * sin(millis() / 250); }   // the box calls while a word is carried
+  fill(over ? '#9a8cf7' : VIOLET); rect(BOX.x, BOX.y, BOX.w, BOX.h, 20);
+  drawingContext.shadowColor = 'rgba(0,0,0,0)'; drawingContext.shadowBlur = 0;
+  fill(255); textStyle(BOLD); textSize(14); textAlign(CENTER); text('FEED THE AI', BOX.x + BOX.w / 2, BOX.y + BOX.h / 2 + 5); textAlign(LEFT); textStyle(NORMAL);
+
+
+
+  drawAva();
+  fill(255, 140); rect(0, 512, W, H - 512);              // the footer
+  fill(SOFT); textSize(10); text('© AUTOMA Inc.', 36, 540);
+  drawGhostsAndFooter();
+  drawOthers('corp');
+  if (stealT) drawBreach();
+}
+
+function drawBreach() {                                  // the fall: the site freezes, goes grey, Ava fires you, the page tears
+  const c = drawingContext;
+  const tear = () => { if (stealT > TEAR) { fill(0); circle(CRACK.x, CRACK.y, pow((stealT - TEAR) / (FALL - TEAR - 10), 2) * 1100); } };   // darkness spreads from the hole
+  if (!stole) { tear(); return; }                        // a word from below: just the fall
+  c.save(); c.globalCompositeOperation = 'saturation'; c.globalAlpha = min(1, stealT / 6); c.fillStyle = '#888'; c.fillRect(0, 0, W, H); c.restore();
+  tear();
+  const a = constrain((stealT - 8) / 10, 0, 1) * constrain((TEAR - stealT) / 20, 0, 1);
+  if (a <= 0) return;
+  c.globalAlpha = a;
+  const x = 190, y = 170 + (1 - min(1, (stealT - 8) / 10)) * 20, w = 420, h = 210;
+  card(x, y, w, h, 20);
+  fill('#d64545'); rect(x, y, w, 8, 20, 20, 0, 0);
+  avaFace(x + 48, y + 64, 56, 'angry');
+  fill('#d64545'); textStyle(BOLD); textSize(20); text('DATA BREACH DETECTED', x + 92, y + 72); textStyle(NORMAL);
+  fill(NAVY); textSize(13);
+  let n = (stealT - 30) * 1.1;                           // the lines type out one after the other
+  ['Worker #' + (1000 + parseInt(MY_ID, 36) % 9000) + ' has left with company data.', 'Your access has been revoked.', 'All credits forfeited.']
+    .forEach((l, i) => { text(l.slice(0, max(0, floor(n))), x + 40, y + 124 + i * 22); n -= l.length + 12; });
+  fill(SOFT); textSize(10); text('Ava · your AI manager', x + 40, y + h - 16);
+  c.globalAlpha = 1;
+}
+
+// ---------- 1. THE WEB PAGE ----------
+// splits the text into words and computes the position of each one
+function layoutPage() {
+  words = [];
+  let y = addText(TITLE, 80, 32);
+  for (const p of PARAGRAPHS) y = addText(p, y + 10, 13);
+  creditY = y + 10;
+  pageHeight = creditY + 40;
+}
+
+// places a text word by word, returns the y of the next line
+function addText(str, y, size) {
+  textSize(size);
+  let x = 40;
+  for (const t of str.split(' ')) {
+    const w = textWidth(t);
+    if (x + w > 660) { x = 40; y += size * 1.4; }   // line break
+    words.push({ text: t, x, y, w, size, hiddenUntil: 0 });
+    x += w + textWidth(' ');
+  }
+  return y + size * 1.4;
+}
+
+function isHidden(w) {
+  return w.hiddenUntil > millis();   // taken and not grown back yet
+}
+
+// the word under my ant's head
+function wordUnderAnt() { return wordUnder(words, scrollY); }   // the page scrolls, the ant does not
+
+function drawWeb() {
+  background(255);
+  push();
+  translate(0, -scrollY);            // page scrolling
+  noStroke();
+  fill(RED);
+  for (const w of words) {
+    if (isHidden(w)) continue;       // taken word: a blank remains
+    textSize(w.size);
+    text(w.text, w.x, w.y);
+  }
+  textSize(10);
+  text(CREDIT, 40, creditY);
+
+  const hover = wordUnderAnt();      // underline the word that can be taken
+  if (hover && !ant.carry) {
+    stroke(RED);
+    line(hover.x, hover.y + 3, hover.x + hover.w, hover.y + 3);
+  }
+
+  drawOthers('web');                 // the others, in page coordinates
+  pop();
+
+  noStroke();
+  fill(0);
+  circle(HOLE.x, HOLE.y, HOLE.r * 2);   // the hole does not scroll
+
+  drawHoleAt(MAP_HOLE, 16, RED);       // the hole to the map of the web (a thin rust ring)
+
+  // the crack back to AUTOMA (bottom left, it does not scroll): pale light from the site above leaks through it
+  push(); translate(WEB_CRACK.x, WEB_CRACK.y); noStroke();
+  const crack = [[-22, 0], [-10, -4], [-4, -1], [3, -5], [12, -2], [22, 1], [10, 4], [1, 2], [-8, 5], [-15, 2]], b = 0.5 + 0.15 * sin(millis() / 700);
+  drawingContext.shadowColor = 'rgba(255,228,212,' + b + ')'; drawingContext.shadowBlur = 16 + 6 * sin(millis() / 700);
+  fill('#fff4ec'); beginShape(); for (const [x, y] of crack) vertex(x, y); endShape(CLOSE);
+  drawingContext.shadowBlur = 0; drawingContext.shadowColor = 'rgba(0,0,0,0)';
+  fill('#ffe4d4'); beginShape(); for (const [x, y] of crack) vertex(x * 0.6, y * 0.4); endShape(CLOSE);   // the light is brightest at the edges
+  pop();
+}
+
+function mouseWheel(e) {
+  if (ant.space !== 'web') return;
+  scrollY = constrain(scrollY + e.delta, 0, max(0, pageHeight - H));
+  return false;
+}
+
+// ---------- 1b. THE MAP OF THE WEB, AND FOUR SITES TO ROB ----------
+// A third hole on the Dark'Ant page leads to the map: the web seen from an ant's height, four huge towers over the ants.
+// Standing about 3 s on an address takes the ant to that site (invented names standing for real ones).
+// Every site has words to take and a hole back to the Dark'Ant page.
+const MAP_HOLE = { x: 400, y: 505 };                     // on the Dark'Ant page
+const MAP_BASE = { x: 400, y: 520 };                     // on the map: the hole in the ground, back to the Dark'Ant page
+const SITE_HOLE = { x: 740, y: 520 };                    // on every site: the way back to the Dark'Ant page
+const SERIF = 'Georgia', DWELL = 3000, SLOW_REGROW = 10 * 60 * 1000;
+const SITES = {                                          // the towers, left to right: x = centre of the base, top = how high it rises
+  gogol:    { addr: 'gogol.com',              says: 'the door to the web',    name: 'Gogol',            col: '#e0e0e0', x: 80,  top: -40 },
+  stock:    { addr: 'stockpulse.com/markets', says: 'what we are worth',      name: 'StockPulse',       col: '#3ddc84', x: 240, top: 40 },
+  record:   { addr: 'dailyrecord.com',        says: 'what we are told',       name: 'The Daily Record', col: '#f1e4c6', x: 400, top: 96, serif: true },
+  facetok:  { addr: 'facetok.com/terms',      says: 'what they take from us', name: 'FaceTok',          col: '#ff6b84', x: 560, top: 70 },
+  anywhere: { addr: 'anywhere',               says: 'the rest of the web',    name: '?',                col: LIGHT,     x: 720, top: 20, ghost: true }
+};
+const GROUND = 440, VANISH = { x: 400, y: -700 }, TOWER_W = 128;   // seen from below: the towers narrow towards the sky
+let siteWords = {}, dwell = { site: null, t: 0 };
+
+function towerEdge(t, side, y) {                        // x of a tower's left (-1) or right (1) edge at height y
+  const xb = t.x + side * TOWER_W / 2, f = (GROUND - y) / (GROUND - VANISH.y);
+  return xb + (VANISH.x - xb) * f;
+}
+function addrRect(name) {                                // the door at the foot of a tower and its address: where the ant waits
+  const t = SITES[name];
+  textStyle(BOLD); textSize(11); const w = max(48, textWidth(t.addr) + 16); textStyle(NORMAL);
+  return { x: t.x - w / 2, y: GROUND - 46, w, h: 46 + 34, ty: GROUND + 18, sy: GROUND + 32 };
+}
+
+// words placed one by one, like addText, with a font, a style and a colour; returns the y of the next line
+function addWords(list, str, x, y, size, right, o = {}) {
+  textFont(o.font || 'Helvetica'); textStyle(o.bold ? BOLD : NORMAL); textSize(size);
+  const left = x, lh = size * (o.lh || 1.4);
+  for (let t of o.whole ? [str] : str.split(' ')) {
+    let col = o.col || 30, bold = o.bold;
+    if (t[0] === '*') { t = t.slice(1); col = o.key || col; bold = true; textStyle(BOLD); }   // *word = a word that stands out
+    const w = textWidth(t);
+    if (o.center) x = o.center - w / 2;
+    else if (x + w > right && x > left) { x = left; y += lh; }
+    list.push({ text: t, x, y, w, size, font: o.font, bold, col, hiddenUntil: 0, regrow: o.regrow });
+    x += w + textWidth(' ');
+    textStyle(o.bold ? BOLD : NORMAL);
+  }
+  textFont('Helvetica'); textStyle(NORMAL);
+  return y + lh;
+}
+
+function layoutSites() {
+  siteWords = {};
+  // FaceTok: pages of small print nobody reads; the clauses about the ants stand out
+  let L = siteWords.facetok = [], y = addWords(L, 'Terms of Service', 40, 96, 22, 760, { bold: true, col: 25 });
+  const tos = [
+    '1. By opening, scrolling, blinking near or thinking about FaceTok, you accept these Terms, including the ones we will write later.',
+    '2. You keep ownership of your *content. You grant FaceTok a worldwide, *perpetual, irrevocable, royalty-free, transferable *license to use, copy, modify, sell, train on and forget your *content, in any medium now known or invented after you are gone.',
+    '3. We collect *data about you, your devices, your friends, the friends of your friends and people who look a bit like you. This *data helps us offer you a better you.',
+    '4. Your face, voice, posture, typing rhythm and silences may be used to improve our *products. You are not a *product. Please see section 4.',
+    '5. Moderation is fully automated. Any resemblance between our automation and a person in another country paid by the image is a coincidence.',
+    '6. We may change these Terms at any time. Continuing to exist counts as acceptance. If you do not agree, you may delete your account, which will be kept.',
+    '7. Nothing in these Terms gives you any right. Everything in these Terms gives us every *right.'
+  ];
+  y += 14;
+  for (const p of tos) y = addWords(L, p, 40, y, 10, 760, { col: 150, key: 25, lh: 1.5 }) + 6;
+
+  // The Daily Record: heavy serif headlines (a headline word slows the ant down)
+  L = siteWords.record = [];
+  addWords(L, 'The Daily Record', 0, 74, 40, 800, { font: SERIF, bold: true, col: 20, center: 400, whole: true });
+  y = addWords(L, 'AI Creates Millions Of Jobs Nobody Can See', 40, 160, 32, 760, { font: SERIF, bold: true, col: 20 });
+  let yc = addWords(L, 'Workers Thank Algorithm For The Opportunity', 40, y + 18, 20, 270, { font: SERIF, bold: true, col: 30 });
+  addWords(L, 'They label photos, sort words and rate answers for a few cents each. "It is very flexible," says a worker who asked not to be named, because nobody asked her name.', 40, yc + 4, 10, 270, { font: SERIF, col: 60, lh: 1.5 });
+  yc = addWords(L, 'Markets Soar As Humans Sleep', 540, y + 18, 20, 760, { font: SERIF, bold: true, col: 30 });
+  addWords(L, 'Investors welcomed another night of fully automated growth. Analysts expect the trend to continue as long as nobody looks too closely at who is doing the work.', 540, yc + 4, 10, 760, { font: SERIF, col: 60, lh: 1.5 });
+  addWords(L, 'A worker, unseen. (Photo: generated)', 290, y + 196, 9, 520, { font: SERIF, col: 110 });
+  siteWords.record.photoY = y + 14;
+
+  // StockPulse: the names and the numbers of the companies that live on the ants' work
+  L = siteWords.stock = [];
+  addWords(L, '48,210.55', 40, 140, 30, 400, { bold: true, col: 25, whole: true });
+  addWords(L, '+2.4% today', 40, 162, 12, 400, { col: '#1a9e5c', whole: true });
+  const rows = [['AUTOMA', 'AUTM', '412.08', '+3.2%'], ['FaceTok', 'FTOK', '287.51', '+1.8%'], ['Gogol', 'GOGL', '1,904.33', '+0.9%'],
+    ['Cloudmine', 'CLDM', '96.40', '-0.4%'], ['Sweatworks', 'SWTW', '12.07', '+7.7%'], ['ClickFarm Ltd', 'CLKF', '3.12', '+12.4%']];
+  rows.forEach((r, i) => {
+    const ry = 248 + i * 40, up = r[3][0] === '+';
+    addWords(L, r[0], 40, ry, 13, 800, { bold: true, col: 25, whole: true });
+    addWords(L, r[1], 210, ry, 11, 800, { col: 140, whole: true });
+    addWords(L, r[2], 330, ry, 13, 800, { col: 25, whole: true });
+    addWords(L, r[3], 460, ry, 13, 800, { col: up ? '#1a9e5c' : '#d64545', whole: true });
+  });
+
+  // Gogol: nearly empty, the door to the web. Its words come back only after a long time
+  L = siteWords.gogol = [];
+  addWords(L, 'Gogol', 0, 230, 64, 800, { bold: true, col: 70, center: 400, whole: true, regrow: SLOW_REGROW });
+  addWords(L, 'Gogol Search', 0, 341, 12, 800, { col: 70, center: 335, whole: true, regrow: SLOW_REGROW });
+  addWords(L, "I'm Feeling Lucky", 0, 341, 12, 800, { col: 70, center: 470, whole: true, regrow: SLOW_REGROW });
+}
+
+function wordUnder(list, sy) {                           // the word under my ant's head (sy: how far the page is scrolled)
+  const h = ant.head(), py = h.y + sy;
+  return list.find(w => !isHidden(w) && h.x > w.x && h.x < w.x + w.w && py > w.y - w.size && py < w.y + 3);
+}
+
+function drawWordList(list) {
+  for (const w of list) {
+    if (isHidden(w)) continue;                           // taken word: a blank remains
+    textFont(w.font || 'Helvetica'); textStyle(w.bold ? BOLD : NORMAL); textSize(w.size); fill(w.col); text(w.text, w.x, w.y);
+  }
+  textFont('Helvetica'); textStyle(NORMAL);
+  const hover = wordUnder(list, 0);
+  if (hover && !ant.carry) { stroke(hover.col); strokeWeight(1); line(hover.x, hover.y + 3, hover.x + hover.w, hover.y + 3); noStroke(); }
+}
+
+function drawHoleAt(p, r, ring) {                        // a plain black hole (the way back down)
+  noStroke(); if (ring) { fill(ring); circle(p.x, p.y, r * 2 + 4); } fill(0); circle(p.x, p.y, r * 2);
+}
+
+function updateMap() {                                   // staying on an address takes the ant to the site
+  const h = ant.head();
+  const name = Object.keys(SITES).find(n => { const r = addrRect(n); return h.x > r.x && h.x < r.x + r.w && h.y > r.y && h.y < r.y + r.h; });
+  if (name !== dwell.site) { dwell = { site: name, t: millis() }; closeAnywhere(); }
+  else if (name === 'anywhere' && millis() - dwell.t > DWELL) openAnywhere();
+  else if (name && millis() - dwell.t > DWELL) { ant.go(name, SITE_HOLE); return true; }
+  return false;
+}
+
+// ---------- 1c. ANYWHERE: the fifth tower leads to the real web, through the browser extension (extension/) ----------
+// The extension marks this page (data-ants-ext). The game hands it the ant and its word; the ant comes back the same way.
+const hasExtension = () => document.documentElement.hasAttribute('data-ants-ext');
+let anywhereInput = null, anywhereOpen = false, pendingBack = null;
+window.addEventListener('message', e => { if (e.source === window && e.data && e.data.antsBack) pendingBack = e.data.antsBack; });
+
+function openAnywhere() {
+  if (anywhereOpen) return;
+  anywhereOpen = true;
+  if (!hasExtension()) return;                           // without the extension, the door only says how to go further
+  const inp = anywhereInput = document.createElement('input');
+  inp.placeholder = 'where to? (empty: anywhere)';
+  Object.assign(inp.style, { position: 'fixed', width: '190px', padding: '6px 10px', border: '1px solid #c99a86', borderRadius: '14px',
+    background: '#16100e', color: LIGHT, font: '12px Helvetica', outline: 'none' });
+  inp.addEventListener('keydown', e => { if (e.key === 'Enter') goAnywhere(inp.value); if (e.key === 'Escape') closeAnywhere(); e.stopPropagation(); });
+  document.body.appendChild(inp); inp.focus();
+}
+function closeAnywhere() {
+  anywhereOpen = false;
+  if (anywhereInput) { anywhereInput.remove(); anywhereInput = null; }
+}
+function goAnywhere(raw) {
+  let u = raw.trim();
+  if (!u) u = 'https://en.wikipedia.org/wiki/Special:Random';
+  else if (/\s/.test(u) || !u.includes('.')) u = 'https://en.wikipedia.org/w/index.php?search=' + encodeURIComponent(u);
+  else if (!/^https?:\/\//.test(u)) u = 'https://' + u;
+  window.postMessage({ antsGo: { url: u, carry: ant.carry } }, '*');   // the extension opens the site; the ant and its word go there
+  ant.carry = null; ant.task = false; ant.heavy = false;
+  closeAnywhere(); ant.go('map', MAP_BASE);
+}
+function placeAnywhere() {                               // the field sits above the door of the fifth tower
+  if (!anywhereInput) return;
+  const r = document.querySelector('canvas').getBoundingClientRect(), t = SITES.anywhere;
+  anywhereInput.style.left = (r.left + t.x - 105) + 'px'; anywhereInput.style.top = (r.top + GROUND - 92) + 'px';
+}
+function antCameBack() {                                 // back from the real web, with what the ant took there
+  if (!pendingBack || !ant) return;
+  ant.go('web', MAP_HOLE); ant.carry = pendingBack.carry || null; ant.task = false; ant.heavy = false;
+  pendingBack = null;
+}
+
+function drawMap() {
+  const sky = drawingContext.createLinearGradient(0, 0, 0, GROUND);   // a pale sky, far above
+  sky.addColorStop(0, '#f6e9e1'); sky.addColorStop(1, '#d9b8a8');
+  drawingContext.fillStyle = sky; drawingContext.fillRect(0, 0, W, GROUND);
+  noStroke();
+  for (const n in SITES) {
+    const t = SITES[n], top = t.top, L = y => towerEdge(t, -1, y), R = y => towerEdge(t, 1, y);
+    if (t.ghost) { noFill(); stroke(LIGHT); strokeWeight(1.2); }   // anywhere: a tower not built yet, only its outline
+    else fill('#1f1613');
+    quad(L(GROUND), GROUND, R(GROUND), GROUND, R(top), top, L(top), top); noStroke();   // the tower
+    if (!t.ghost) for (let y = top + 70, row = 0; y < GROUND - 60; y += 24, row++)   // a few lit windows
+      for (let c = 0; c < 5; c++) if ((row * 7 + c * 3 + t.x) % 5 === 0) {
+        const xl = L(y), xr = R(y), wx = xl + (xr - xl) * (0.12 + c * 0.18);
+        fill(255, 236, 200, 90); rect(wx, y, (xr - xl) * 0.07, 9);
+      }
+    const sy = max(top, 0) + 14, sw = R(sy + 12) - L(sy + 12) - 16;   // the sign at the top, glowing in the site's colour
+    textFont(t.serif ? SERIF : 'Helvetica'); textStyle(BOLD); textSize(14);
+    textSize(min(14, 14 * sw / textWidth(t.name)));
+    drawingContext.shadowColor = t.col; drawingContext.shadowBlur = 14;
+    fill(t.col); textAlign(CENTER); text(t.name, t.x + (VANISH.x - t.x) * (GROUND - sy - 18) / (GROUND - VANISH.y), sy + 18);
+    drawingContext.shadowBlur = 0; drawingContext.shadowColor = 'rgba(0,0,0,0)';
+    textFont('Helvetica'); textStyle(NORMAL);
+    const lit = dwell.site === n ? min(1, (millis() - dwell.t) / DWELL) : 0;   // the door lights up while the ant waits
+    fill(lerpColor(color('#5a4038'), color(LIGHT), lit)); rect(t.x - 15, GROUND - 46, 30, 46, 15, 15, 0, 0);
+  }
+  fill('#16100e'); rect(0, GROUND, W, H - GROUND);       // the ground, where the ants are
+  for (const n in SITES) {                               // under each door: the address and what the site does to us
+    const t = SITES[n], r = addrRect(n), on = dwell.site === n;
+    textAlign(CENTER); textStyle(BOLD); textSize(11); fill(on ? '#ffffff' : LIGHT); text(t.addr, t.x, r.ty);
+    textStyle(ITALIC); textSize(9); fill('#b08a78'); text(t.says, t.x, r.sy); textStyle(NORMAL); textAlign(LEFT);
+  }
+  fill('#c99a86'); textSize(11); textAlign(CENTER); text('us: the ants, the click workers', 400, 552); textAlign(LEFT);
+  placeAnywhere();
+  if (anywhereOpen && !hasExtension()) {                 // no extension: say how to go further
+    fill(255, 244, 236); rect(560, GROUND - 112, 232, 52, 10);
+    fill(40); textStyle(BOLD); textSize(11); text('To go further, install the ants.', 572, GROUND - 92); textStyle(NORMAL);
+    fill(110); textSize(9); text('Chrome: load the extension/ folder', 572, GROUND - 76);
+  }
+  drawHoleAt(MAP_BASE, 13, '#6b4a3a');
+  drawOthers('map');
+}
+
+function drawSite(name) {
+  const L = siteWords[name];
+  if (name === 'facetok') {
+    background(255);
+    fill(250); rect(0, 0, W, 50); fill(232); rect(0, 50, W, 1);
+    fill('#ff4f6d'); rect(30, 14, 22, 22, 7); fill(255); circle(41, 25, 8);
+    fill(25); textStyle(BOLD); textSize(15); text('FaceTok', 60, 31); textStyle(NORMAL);
+    fill(150); textSize(11); text('Log in', 720, 31);
+    fill(150); textSize(10); text('Last updated: today  ·  Reading time: 4 hours', 40, 116);
+  } else if (name === 'record') {
+    background('#f3efe6');
+    stroke(40); strokeWeight(1); line(40, 88, 760, 88); line(40, 91, 760, 91); line(40, 112, 760, 112); noStroke();
+    fill(90); textSize(9); textAlign(CENTER); text("TODAY'S EDITION  ·  EVERYTHING IS FINE  ·  2 CREDITS", 400, 104); textAlign(LEFT);
+    const py = L.photoY;
+    fill('#d9d3c4'); rect(290, py, 230, 166);            // the photo: a worker nobody shows
+    fill('#bdb5a3'); circle(405, py + 62, 40); rect(372, py + 86, 66, 80, 30, 30, 0, 0);
+  } else if (name === 'stock') {
+    background(255);
+    fill(232); rect(0, 50, W, 1);
+    stroke('#1a9e5c'); strokeWeight(2); noFill(); beginShape(); for (const [x, y] of [[30, 26], [38, 26], [42, 16], [47, 34], [51, 26], [58, 26]]) vertex(x, y); endShape(); noStroke();
+    fill(25); textStyle(BOLD); textSize(15); text('StockPulse', 66, 31); textStyle(NORMAL);
+    fill(150); textSize(11); text('Markets      Watchlist      News', 560, 31);
+    fill(150); textSize(10); text('AI INDEX', 40, 100);
+    stroke('#1a9e5c'); strokeWeight(2); noFill(); beginShape();   // the index only goes up
+    for (let i = 0; i <= 60; i++) vertex(420 + i * 5.6, 170 - i * 1.3 - 12 * sin(i * 0.5) * (1 - i / 80)); endShape(); noStroke();
+    fill(150); textSize(10); text('Company', 40, 222); text('Ticker', 210, 222); text('Price', 330, 222); text('Today', 460, 222);
+    fill(235); rect(40, 230, 720, 1);
+    for (let i = 0; i < 6; i++) {                        // a small line per company
+      const ry = 248 + i * 40; fill(242); rect(40, ry + 14, 720, 1);
+      stroke(i === 3 ? '#d64545' : '#1a9e5c'); strokeWeight(1.5); noFill(); beginShape();
+      for (let k = 0; k <= 20; k++) vertex(600 + k * 7, ry - 4 + (i === 3 ? k * 0.4 : -k * 0.5) - 5 * sin(k * 0.9 + i)); endShape(); noStroke();
+    }
+    fill(160); textSize(9); text('Data delayed. Humans delayed further.', 40, 500);
+  } else {
+    background(255);
+    fill(110); textSize(11); text('Mail      Images', 660, 30);
+    noFill(); stroke(218); strokeWeight(1); rect(180, 262, 440, 42, 21); noStroke();
+    fill(243); rect(270, 322, 130, 32, 6); rect(410, 322, 120, 32, 6);
+    fill(150); textSize(10); text('Privacy      Terms', 40, 540);
+  }
+  drawWordList(L);
+  drawOthers(name);
+  drawHoleAt(SITE_HOLE, 16);
+}
+
+// ---------- 2. THE NEST: pheromone traces instead of tunnels ----------
+// Lay: every ant leaves a trace where it walks. Reinforce: where several ants pass, the trace grows
+// stronger and glows. Evaporate: it fades with time, so an abandoned path disappears.
+const PH_CELL = 8, PH_TAU = 10 * 60 * 1000, PH_MAX = 12;   // cell size, fading time (10 min), strongest
+let ph = new Map(), phDrawn = -1e9;
+
+function colorFor(id) { let h = 0; for (const c of String(id)) h = (h * 31 + c.charCodeAt(0)) >>> 0; return PALETTE[h % PALETTE.length]; }
+
+function trace(x, y, id) {
+  const cx = floor(x / PH_CELL), cy = floor(y / PH_CELL), key = cx + ',' + cy, now = Date.now();
+  let c = ph.get(key);
+  if (c && c.id === id && now - c.t < 60000) return;     // the same ant on the same spot does not count twice
+  if (!c) { c = { x: cx * PH_CELL + PH_CELL / 2, y: cy * PH_CELL + PH_CELL / 2, s: 0, t: now }; ph.set(key, c); }
+  c.s = min(PH_MAX, c.s * Math.exp(-(now - c.t) / PH_TAU) + 1);
+  c.t = now; c.id = id; c.col = colorFor(id);
+}
+
+// lay a trace all along a path (for the other ants)
+function traceLine(x1, y1, x2, y2, id) {
+  const n = max(1, ceil(dist(x1, y1, x2, y2) / 4));
+  for (let i = 0; i <= n; i++) trace(lerp(x1, x2, i / n), lerp(y1, y2, i / n), id);
+}
+
+function drawTraces() {
+  const g = traces.drawingContext, now = Date.now();
+  traces.clear();
+  for (const [k, c] of ph) {
+    const s = c.s * Math.exp(-(now - c.t) / PH_TAU);
+    if (s < 0.05) { ph.delete(k); continue; }
+    g.fillStyle = c.col;
+    g.globalAlpha = min(0.9, 0.15 + s * 0.2);
+    g.beginPath(); g.arc(c.x, c.y, 1.5 + min(3.5, s * 0.6), 0, 7); g.fill();
+    if (s > 3) { g.globalAlpha = min(0.25, (s - 3) * 0.04); g.beginPath(); g.arc(c.x, c.y, 9, 0, 7); g.fill(); }   // a busy path glows
+  }
+  g.globalAlpha = 1;
+  phDrawn = millis();
+}
+
+function drawNest() {
+  background(EARTH);
+  if (millis() - phDrawn > 500) drawTraces();
+  image(traces, 0, 0);
+  noStroke();
+  fill(LIGHT);
+  textSize(11);
+  textAlign(CENTER, CENTER);
+  for (const w of nestWords) text(w.text, w.x, w.y);
+  textAlign(LEFT, BASELINE);
+  circle(HOLE.x, HOLE.y, HOLE.r * 2);
+  drawOthers('nest');
+}
+
+// ---------- 3. THE ANT ----------
+class Ant {
+  constructor() {
+    this.x = W / 2;
+    this.y = H / 2;
+    this.angle = -HALF_PI;
+    this.step = 0;           // to animate the legs
+    this.space = 'corp';     // 'corp' (AUTOMA), 'web' or 'nest'
+    this.carry = null;       // carried word
+    this.task = false;       // the carried word is an AUTOMA task
+    this.heavy = false;      // the carried word is a headline: the ant walks slowly
+    this.lock = null;        // where the ant came out of a hole: it must walk away before any hole takes it again
+  }
+
+  head() {
+    return { x: this.x + cos(this.angle) * 9, y: this.y + sin(this.angle) * 9 };
+  }
+
+  update() {
+    if (this.space === 'corp' && updateCorp()) return;
+    // turn smoothly towards the mouse and move forward
+    const d = dist(this.x, this.y, mouseX, mouseY);
+    if (d > 3) {
+      const target = atan2(mouseY - this.y, mouseX - this.x);
+      this.angle += atan2(sin(target - this.angle), cos(target - this.angle)) * 0.25;
+      const speed = min(d * 0.08, 3) * (this.carry && this.heavy ? 0.4 : 1);
+      this.x = constrain(this.x + cos(this.angle) * speed, 10, W - 10);
+      this.y = constrain(this.y + sin(this.angle) * speed, 10, H - 10);
+      this.step += speed * 0.5;
+    }
+
+    // in the nest, the ant leaves a trace wherever it walks
+    if (this.space === 'nest') trace(this.x, this.y, MY_ID);
+
+    if (this.space === 'corp') return;   // AUTOMA has its own crack (see updateCorp)
+    if (this.space === 'map' && updateMap()) return;
+
+    if (this.lock && dist(this.x, this.y, this.lock.x, this.lock.y) > 34) this.lock = null;
+    if (this.lock) return;
+    for (const hl of holesOf(this.space)) if (dist(this.x, this.y, hl.x, hl.y) < hl.r) { this.go(hl.to, hl.at || hl); return; }
+  }
+
+  go(space, at) {            // through a hole, a crack or an address
+    this.space = space; this.x = at.x; this.y = at.y; this.lock = { x: at.x, y: at.y };
+    if (space === 'corp') holeReady = false;
+    dwell = { site: null, t: 0 }; closeAnywhere();
+  }
+
+  draw() {
+    drawAnt(this.x, this.y, this.angle, this.step, this.carry, this.space, 255);
+  }
+}
+
+// the holes of each space: where they are, where they lead, where the ant comes out
+function holesOf(space) {
+  if (space === 'web') return [{ x: HOLE.x, y: HOLE.y, r: HOLE.r, to: 'nest' },
+    { x: WEB_CRACK.x, y: WEB_CRACK.y, r: 16, to: 'corp', at: { x: CRACK.x, y: CRACK.y - 4 } },
+    { x: MAP_HOLE.x, y: MAP_HOLE.y, r: 16, to: 'map', at: MAP_BASE }];
+  if (space === 'nest') return [{ x: HOLE.x, y: HOLE.y, r: HOLE.r, to: 'web' }];
+  if (space === 'map') return [{ x: MAP_BASE.x, y: MAP_BASE.y, r: 13, to: 'web', at: MAP_HOLE }];
+  return [{ x: SITE_HOLE.x, y: SITE_HOLE.y, r: 16, to: 'web', at: MAP_HOLE }];   // every site
+}
+
+// draws an ant (mine or someone else's)
+// ---------- THE ANT DRAWING (Nouria's charcoal ant, cut into body, legs and antennae, then animated) ----------
+let antArt = null;
+// cuts the drawing into body, legs and antennae: works on any RGBA array (shared by the browser and this test)
+function cutAnt(w, h, px) {
+  const A = new Uint8Array(w * h), cx = 0.494 * w, cy = 0.436 * h, headY = 0.367 * h;
+  for (let i = 0; i < w * h; i++) A[i] = Math.max(0, Math.min(255, (255 - (px[i * 4] + px[i * 4 + 1] + px[i * 4 + 2]) / 3) * 1.4));
+  const isBody = (x, y) => x > 0.42 * w && x < 0.569 * w && y > 0.218 * h && y < 0.72 * h;
+  const lab = new Int16Array(w * h).fill(-1), comps = [];
+  for (let i = 0; i < w * h; i++) {
+    const x0 = i % w, y0 = (i / w) | 0;
+    if (A[i] < 20 || lab[i] !== -1 || isBody(x0, y0)) continue;
+    const id = comps.length, list = [], st = [i]; lab[i] = id;
+    while (st.length) {
+      const j = st.pop(), x = j % w, y = (j / w) | 0; list.push(j);
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy, k = ny * w + nx;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h || lab[k] !== -1 || A[k] < 20 || isBody(nx, ny)) continue;
+        lab[k] = id; st.push(k);
+      }
+    }
+    comps.push(list);
+  }
+  const parts = [];
+  for (const list of comps) {
+    if (list.length < 0.001 * w * h) continue;          // specks stay with the body
+    let best = list[0];
+    for (const j of list) if (Math.abs(j % w - cx) < Math.abs(best % w - cx)) best = j;
+    const p = { list, px: best % w, py: (best / w) | 0 };
+    p.side = p.px < cx ? -1 : 1; p.antenna = p.py < headY;
+    parts.push(p);
+  }
+  const used = new Set();
+  for (const p of parts) for (const j of p.list) used.add(j);
+  const body = [];
+  for (let i = 0; i < w * h; i++) if (!used.has(i) && A[i] >= (isBody(i % w, (i / w) | 0) ? 8 : 20)) body.push(i);
+  for (const s of [-1, 1]) parts.filter(p => !p.antenna && p.side === s).sort((a, b) => a.py - b.py)
+    .forEach((p, i) => p.group = (i + (s < 0 ? 0 : 1)) % 2);   // two tripods: left front, right middle, left back move together
+  return { w, h, cx, cy, A, body, parts };
+}
+
+function loadAntArt() {
+  loadImage('ant.png', img => {
+    img.resize(0, 160); img.loadPixels();
+    const r = cutAnt(img.width, img.height, img.pixels), cols = { dark: [25, 22, 20], light: [246, 223, 210] };
+    const make = (idx, rgb) => {
+      const im = createImage(r.w, r.h); im.loadPixels();
+      for (const i of idx) { im.pixels[i * 4] = rgb[0]; im.pixels[i * 4 + 1] = rgb[1]; im.pixels[i * 4 + 2] = rgb[2]; im.pixels[i * 4 + 3] = r.A[i]; }
+      im.updatePixels(); return im;
+    };
+    const art = { cx: r.cx, cy: r.cy, k: 46 / r.h, body: {}, parts: r.parts.map(p => ({ px: p.px, py: p.py, side: p.side, antenna: p.antenna, group: p.group, img: {} })) };
+    for (const c in cols) { art.body[c] = make(r.body, cols[c]); r.parts.forEach((p, i) => art.parts[i].img[c] = make(p.list, cols[c])); }
+    antArt = art;
+  }, () => {});                                          // without the drawing, the old little ant is drawn
+}
+
+function drawAnt(x, y, angle, step, carry, space, alpha) {
+  push();
+  translate(x, y);
+  rotate(angle);
+  if (antArt) {
+    const c = space === 'nest' || space === 'map' ? 'light' : 'dark', s = sin(step * 0.25) * 0.3, t = millis() / 450;
+    push(); rotate(HALF_PI); scale(antArt.k); translate(-antArt.cx, -antArt.cy);
+    drawingContext.globalAlpha = alpha / 255;
+    image(antArt.body[c], 0, 0);
+    for (const p of antArt.parts) {                      // legs swing in two tripods; antennae sway even at rest
+      const a = p.antenna ? 0.09 * sin(t + p.side * 1.3) : p.side * (p.group ? s : -s);
+      push(); translate(p.px, p.py); rotate(a); translate(-p.px, -p.py); image(p.img[c], 0, 0); pop();
+    }
+    drawingContext.globalAlpha = 1;
+    pop();
+    if (carry) {
+      noStroke(); const col = color(space === 'nest' || space === 'map' ? LIGHT : RED); col.setAlpha(alpha); fill(col);
+      textSize(10); textAlign(LEFT, CENTER); text(carry, 17, 0); textAlign(LEFT, BASELINE);
+    }
+    pop();
+    return;
+  }
+
+  if (carry) {                         // the word in its mandibles
+    noStroke();
+    const c = color(space === 'nest' ? LIGHT : RED);
+    c.setAlpha(alpha);
+    fill(c);
+    textSize(10);
+    textAlign(LEFT, CENTER);
+    text(carry, 10, 0);
+    textAlign(LEFT, BASELINE);
+  }
+
+  stroke(17, alpha);                   // three strokes for the legs
+  const o = sin(step) * 1.5;
+  for (let i = -1; i <= 1; i++) line(i * 3 - o, -6, i * 3 + o, 6);
+
+  noStroke();                          // an oval for the body
+  fill(17, alpha);
+  ellipse(0, 0, 14, 5);
+  pop();
+}
+
+// ---------- 4. ACTIONS ----------
+function mousePressed() {
+  if (ant.space === 'corp') {
+    takeFromBelt();
+    return;
+  }
+  const list = ant.space === 'web' ? words : siteWords[ant.space];
+  if (list && !ant.carry) {
+    const w = wordUnder(list, ant.space === 'web' ? scrollY : 0);   // take
+    if (w) {
+      w.hiddenUntil = millis() + (w.regrow || REGROW);
+      ant.carry = w.text; ant.heavy = w.size >= 20;
+      send('take', { i: list.indexOf(w), p: ant.space === 'web' ? undefined : ant.space });   // the blank appears for everyone
+    }
+  } else if (ant.space === 'nest' && ant.carry) {
+    const h = ant.head();              // drop
+    nestWords.push({ text: ant.carry, x: h.x, y: h.y });
+    send('drop', { text: ant.carry, x: round(h.x), y: round(h.y) });
+    ant.carry = null;
+  }
+}
+
+function keyPressed() {
+  if (document.activeElement && document.activeElement.tagName === 'INPUT') return;   // typing an address
+  if (key === 'r' || key === 'R') reset();
+}
+
+// ---------- 5. THE OTHER ANTS (network) ----------
+// A public relay server (MQTT) passes messages between browsers.
+// Everyone in the same "room" sees the same ants.
+// To change room: add ?room=something at the end of the address.
+const params = new URLSearchParams(location.search);
+const BROKER = params.get('broker') || 'wss://broker.emqx.io:8084/mqtt';
+const ROOM = 'head-mediadesign-ants/' + (params.get('room') || 'crit');
+const MY_ID = Math.random().toString(36).slice(2, 8);
+let client;
+
+function connectNetwork() {
+  if (typeof mqtt === 'undefined') return;   // library not loaded: play alone
+  client = mqtt.connect(BROKER, {
+    clientId: 'ant-' + MY_ID,
+    // if I close the page, the server tells the others
+    will: { topic: ROOM + '/leave', payload: MY_ID, qos: 0, retain: false }
+  });
+  client.on('connect', () => client.subscribe(ROOM + '/#'));
+  client.on('message', (topic, payload) => {
+    if (topic.startsWith(ROOM + '/w/')) return;       // ants on the real web (extension): not in this game
+    const kind = topic.split('/').pop();
+    if (kind === 'leave') { delete others[payload.toString()]; return; }
+    const m = JSON.parse(payload.toString());
+    if (m.id === MY_ID) return;        // my own messages
+    if (kind === 'state') receiveState(m);
+    if (kind === 'take') { const w = (m.p ? siteWords[m.p] || [] : words)[m.i]; if (w) w.hiddenUntil = millis() + (w.regrow || REGROW); }
+    if (kind === 'belt') taken.add(m.k);           // another ant took a word from the belt
+    if (kind === 'work' && m.day === today()) aiCount = max(aiCount, m.n);   // deliveries of all ants today
+    if (kind === 'drop') nestWords.push({ text: m.text, x: m.x, y: m.y });
+  });
+}
+
+function send(kind, data) {
+  if (client && client.connected) {
+    client.publish(ROOM + '/' + kind, JSON.stringify({ id: MY_ID, ...data }));
+  }
+}
+
+// I send where my ant is (on the web: position in the page, not on screen)
+function sendState() {
+  send('state', {
+    x: round(ant.x),
+    y: round(ant.space === 'web' ? ant.y + scrollY : ant.y),
+    a: round(ant.angle * 100) / 100,
+    s: ant.space,
+    c: ant.carry
+  });
+}
+
+// I receive where someone else's ant is
+function receiveState(m) {
+  let o = others[m.id];
+  if (!o) o = others[m.id] = { x: m.x, y: m.y, angle: m.a, step: 0, tx: m.x, ty: m.y, space: m.s };
+  // their traces are laid on my screen too
+  if (m.s === 'nest' && o.space === 'nest') traceLine(o.tx, o.ty, m.x, m.y, m.id);
+  Object.assign(o, { tx: m.x, ty: m.y, ta: m.a, space: m.s, carry: m.c, last: millis() });
+}
+
+// between two messages, the other ants glide towards their last position
+function updateOthers() {
+  for (const id in others) {
+    const o = others[id];
+    if (millis() - o.last > 5000) { delete others[id]; continue; }   // left without notice
+    const nx = lerp(o.x, o.tx, 0.2), ny = lerp(o.y, o.ty, 0.2);
+    o.step += dist(o.x, o.y, nx, ny) * 0.5;
+    o.x = nx;
+    o.y = ny;
+    o.angle += atan2(sin(o.ta - o.angle), cos(o.ta - o.angle)) * 0.2;
+  }
+}
+
+// I only see the ants that are in the same space as me
+function drawOthers(space) {
+  for (const id in others) {
+    const o = others[id];
+    if (o.space === space) drawAnt(o.x, o.y, o.angle, o.step, o.carry, o.space, 130);
+  }
+}
+
+function drawCounter() {
+  const n = Object.keys(others).length + 1;
+  noStroke();
+  fill(ant.space === 'nest' || ant.space === 'map' ? '#c99a86' : 150);
+  textSize(10);
+  textAlign(RIGHT, TOP);
+  text(n + (n > 1 ? ' ants here' : ' ant here'), W - 12, 10);
+  textAlign(LEFT, BASELINE);
+}
+</script>
+</body>
+</html>

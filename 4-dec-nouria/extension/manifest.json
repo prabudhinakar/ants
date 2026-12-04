@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Ants Playing the Web",
+  "version": "0.1",
+  "description": "Your ant leaves the game and walks on the real web, taking words.",
+  "background": { "service_worker": "bg.js" },
+  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_idle" }],
+  "permissions": ["storage"],
+  "action": { "default_title": "Ants: on / off" },
+  "web_accessible_resources": [{ "resources": ["ant.png"], "matches": ["<all_urls>"] }]
+}
