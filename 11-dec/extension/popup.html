@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+  body { width: 250px; margin: 0; padding: 14px; background: #b9895f; color: #3a1d0c; font: 13px/1.4 Helvetica, Arial, sans-serif; }
+  h1 { font-size: 14px; margin: 0 0 10px; }
+  label { display: block; padding: 6px 8px; margin: 0 0 4px; border-radius: 8px; cursor: pointer; }
+  label:hover { background: rgba(255,255,255,.25); }
+  label small { display: block; color: #5e3b2a; font-size: 11px; }
+  .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  hr { border: 0; border-top: 1px solid rgba(58,29,12,.25); margin: 10px 0; }
+  input[type=text] { width: 100%; box-sizing: border-box; padding: 5px 7px; border: 1px solid #5e3b2a; border-radius: 6px; background: rgba(255,255,255,.5); font: 11px Helvetica, Arial, sans-serif; }
+  a { color: #6b2f14; font-size: 11px; }
+  .v { font-size: 10px; color: #5e3b2a; margin-top: 8px; }
+</style></head>
+<body>
+  <h1>Ants</h1>
+  <div class="row"><b>Ants on this browser</b><input type="checkbox" id="on"></div>
+  <label><input type="radio" name="mode" value="follow"> Follow my pointer<small>Click a word or image to take it; double-click to put it down.</small></label>
+  <label><input type="radio" name="mode" value="auto"> Eat by themselves<small>The ant picks words and images and carries them to the hole. Move the mouse to steer it.</small></label>
+  <hr>
+  <div style="font-size:11px;margin-bottom:4px">Nest address</div>
+  <input type="text" id="nest" spellcheck="false">
+  <div style="margin-top:8px"><a href="#" id="open">open the nest</a></div>
+  <div class="v" id="v"></div>
+  <script src="config.js"></script>
+  <script src="popup.js"></script>
+</body></html>

@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en" data-ants-skip>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ants Playing the Web — credits</title>
+<link rel="icon" href="data:,">
+<style>
+  html { background: #b9895f; }
+  body { max-width: 640px; margin: 0 auto; padding: 56px 24px 80px; color: #3a1d0c; font: 15px/1.6 Helvetica, Arial, sans-serif; }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; margin: 36px 0 8px; color: #6b2f14; }
+  p, li { margin: 0 0 10px; }
+  ul { padding-left: 18px; margin: 0; }
+  a { color: #6b2f14; }
+  .back { display: inline-block; margin-bottom: 28px; font-size: 13px; }
+  .sub { color: #5e3b2a; margin: 0 0 8px; }
+  .todo { background: rgba(255,255,255,.35); padding: 0 4px; border-radius: 3px; }
+  footer { margin-top: 48px; font-size: 12px; color: #5e3b2a; }
+</style>
+</head>
+<body>
+<a class="back" href="/" id="back">← back to the nest</a>
+<h1>Ants Playing the Web</h1>
+<p class="sub">Credits</p>
+
+<h2>The project</h2>
+<p>Ants walk on the real web. Your ant takes the words and images of any site, carries them down a hole in the corner of the page and brings them to a shared nest, where everybody's ants meet, move each other's pieces and walk back to the sites the pieces came from.</p>
+<p>It started as a prototype of ants playing in the pages of the web, and grew into a plugin (the ants on the web) and a nest (the ants at home). The theme is <b>co-presence</b>: being on the same page as strangers, without a word, only through traces: a missing word, a block pushed to another place, a trail of footprints.</p>
+<p>What the plugin does: the ant follows your pointer, or goes eating by itself. It leaves a blank where it took a word or image. Pieces you put down on a page become blocks that every ant on that page can push and pick up again.</p>
+
+<h2>Team</h2>
+<ul>
+  <li><b>Nouria Da Ros</b>: the gallery, the charcoal ant drawing, the pointer-following ant, the first plugin.</li>
+  <li><b>Prabu</b>: the nest server, the blocks, the second plugin mode, the credits.</li>
+</ul>
+<p class="sub"><span class="todo">to complete: course / school, year, tutors</span></p>
+
+<h2>Credits</h2>
+<ul>
+  <li>The ant drawing is a charcoal drawing by Nouria Da Ros.</li>
+  <li><a href="https://p5js.org/">p5.js</a> 1.9.4 (LGPL), loaded from jsDelivr, draws the nest.</li>
+  <li>Everything else is plain HTML, CSS and JavaScript. The server is plain <a href="https://nodejs.org/">Node.js</a>, with its own small WebSocket and zip code, and no dependencies.</li>
+  <li>Type: Helvetica / Arial, whatever the visitor's system has. No font files are loaded.</li>
+  <li>The words and images in the nest belong to the sites they were taken from; each piece links back to its source.</li>
+  <li>Code written with help from <a href="https://claude.com/claude-code">Claude Code</a> (Anthropic).</li>
+  <li><span class="todo">to complete: people who helped, texts and references that inspired the project</span></li>
+</ul>
+
+<h2>Code, process and logbook</h2>
+<p>Everything is in the project repository:
+  <a href="https://github.com/prabudhinakar/ants">github.com/prabudhinakar/ants</a>.</p>
+<ul>
+  <li><b>README.md</b>: introduction, instructions, credits.</li>
+  <li><b>code</b>: the nest, the server and the plugin.</li>
+  <li><b>logbook</b>: notes, texts and images of the research and the process.</li>
+</ul>
+
+<footer>The plugin collects nothing about you. What an ant takes is sent to the nest, kept there for everyone to see, and can be wiped by the makers.</footer>
+<script>document.getElementById('back').addEventListener('click', () => { try { sessionStorage.setItem('antsFromCredits', '1'); } catch (e) {} });</script>
+</body>
+</html>

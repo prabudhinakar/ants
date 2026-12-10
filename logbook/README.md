@@ -1,0 +1,9 @@
+# Logbook
+
+Notes on the research and the process, newest last. Add texts, images and sketches here.
+
+- 2026-11-25 — Started from Nouria's p5.js + MQTT prototype of ants playing in article pages. Built a live world with portals and a marketplace (`25-nov/`).
+- 2026-12-03 — Pivot: no more article world. A Chrome plugin lets ants "eat" things from any website and carry them to a shared nest (`3-dec/`). Decisions: exact fidelity of items, each item links to its source, no accounts, no moderation.
+- 2026-12-04 — Nouria's own version: a p5.js game (AUTOMA, the Dark'Ant page, nest, five towers of sites) and her "anywhere" plugin (`4-dec-nouria/`).
+- 2026-12-10 — Nouria's gallery: an endless nest where the ant follows the pointer, words and images are cut out with their look, a hole leads to the real web (`10-dec-nouria/`).
+- 2026-12-11 — Merge (`11-dec/`): Nouria's walking ant and gallery, Prabu's own server. Nest as landing page and credits page; earth background with an always-charcoal ant; footprints instead of pixel traces; pieces put down on a site become blocks that ants push; two plugin modes (follow / eat by itself); 1-second ring before a piece opens its site. Plugin distributed as a zip (no Chrome Web Store, no Safari).
