@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="en" data-ants-game>
+<head>
+<meta charset="utf-8">
+<title>Ants Playing the Web — the gallery</title>
+<script src="https://cdn.jsdelivr.net/npm/p5@1.9.4/lib/p5.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #3f1606; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<script>
+// The gallery: an endless nest, and the real web through the extension (extension/).
+// Mouse: the ant walks towards it (the view follows) · Shift: faster
+// Click on a piece: pick it up · click again: put it down (anyone can move any piece)
+// Stay ~2 s on a piece: the ant goes to the site it came from.
+// The hole (in the middle of the gallery) leads to the real web: the ant comes out on a search engine. On every site, the hole there brings the ant back.
+// On a site: click a word = take it with its look; hold the mouse on an image and walk around a part = cut that shape out.
+// Every piece is kept for everyone (the relay keeps each one; the browser keeps a copy).
+
+// ---------- SETTINGS ----------
+const RED = '#7a2e12', EARTH = '#3f1606', LIGHT = '#f6dfd2';
+const PALETTE = ['#c8553d', '#d9a441', '#d98e9a', '#f6dfd2', '#a8643a'];   // the colours of the traces
+const HOLE = { x: 0, y: 0, r: 20 };      // the way out to the real web, in the middle of the gallery
+const DWELL = 2000;                      // staying this long on a piece takes the ant to its site
+const AREA = 150 * 110;                  // every image has this surface (whole, with its own proportions)
+const SINCE = 1796844157000;             // the gallery was emptied then: older pieces are forgotten (and wiped from the relay)
+
+// ---------- STATE ----------
+let items = new Map();     // the pieces in the gallery, by id: { id, kind: 'word' | 'image' | 'text', text, img, w, h, src, x, y, t, m }
+let held = {};             // pieces carried by other ants: piece id -> ant id
+let ant;                   // my ant
+let others = {};           // the other people's ants, stored by id
+let cam = { x: 0, y: 0 };  // the top-left corner of the view, in the gallery
+let dwell = { id: null, t: 0, done: null };
+let mouseSeen = false;     // the ant waits until the mouse is on the page
+
+function setup() {
+  createCanvas(windowWidth, windowHeight);
+  textFont('Helvetica');
+  ant = new Ant();
+  cam.x = ant.x - width / 2; cam.y = ant.y - height / 2;
+  loadAntArt();
+  loadKept();
+  makeClearButton();
+  connectNetwork();
+}
+// every night at midnight (the visitor's own clock) the gallery page reloads; the pieces stay, the traces start again
+const today = new Date().toDateString();
+setInterval(() => { if (new Date().toDateString() !== today) { dirty = true; saveKept(); location.reload(); } }, 1000);
+
+function windowResized() { resizeCanvas(windowWidth, windowHeight); }
+function mouseMoved() { mouseSeen = true; }
+document.documentElement.addEventListener('mouseleave', () => mouseSeen = false);
+
+function draw() {
+  antCameBack();
+  ant.update();
+  updateOthers();
+  updateDwell();
+  if (frameCount % 6 === 0) sendState();   // 10 times per second
+  if (frameCount % 120 === 0) saveKept();
+  cam.x = lerp(cam.x, ant.x - width / 2, 0.12);
+  cam.y = lerp(cam.y, ant.y - height / 2, 0.12);
+
+  background(EARTH);
+  push(); translate(-round(cam.x), -round(cam.y));   // the gallery, seen from where the ant is
+  drawTraces();
+  noStroke(); fill(LIGHT); circle(HOLE.x, HOLE.y, HOLE.r * 2);
+  drawItems();
+  drawOthers();
+  ant.draw();
+  pop();
+
+  drawHoleArrow();
+  placeClearButton();
+  drawNoExtension();
+  drawCounter();
+}
+
+const inView = (x, y, m = 200) => x > cam.x - m && x < cam.x + width + m && y > cam.y - m && y < cam.y + height + m;
+
+// ---------- 1. THE PIECES, KEPT ----------
+// Each piece is its own retained message on the relay (ROOM/item/<id>); a move sends it again with a newer m.
+// The browser keeps a copy and gives back to the relay what the relay has forgotten.
+let dirty = false, relaySeen = new Set();
+let clearedAt = +(localStorage.getItem('antsCleared') || 0);   // the last time someone pressed "clear"
+const newId = () => MY_ID + '-' + Date.now().toString(36);
+const ID_OK = /^[\w-]{1,64}$/, IMG_OK = /^data:image\/(png|jpeg|webp);base64,/;
+
+function clean(r) {                                      // a piece from elsewhere: keep only what is expected
+  if (!r || !ID_OK.test(r.id) || !isFinite(r.x) || !isFinite(r.y)) return null;
+  const it = { id: r.id, kind: r.kind === 'image' ? 'image' : r.kind === 'word' ? 'word' : 'text',
+    text: String(r.text || '').slice(0, 60), x: +r.x, y: +r.y, t: +r.t || 0, m: +r.m || 0 };
+  if (it.kind !== 'text') {
+    if (typeof r.img !== 'string' || !IMG_OK.test(r.img) || r.img.length > 400000) it.kind = 'text';
+    else {
+      it.img = r.img; it.w = constrain(+r.w || 20, 2, 400); it.h = constrain(+r.h || 14, 2, 400);
+      if (it.kind === 'image') { const q = it.w / it.h; it.w = round(constrain(Math.sqrt(AREA * q), 20, 400)); it.h = round(constrain(Math.sqrt(AREA / q), 20, 400)); }
+    }
+  }
+  if (typeof r.src === 'string' && /^https?:\/\//.test(r.src)) it.src = r.src.slice(0, 2000);
+  if (it.kind === 'text' && !it.text) return null;
+  return it;
+}
+function upsert(r) {                                     // add a piece, or move it if this version is newer
+  const it = clean(r);
+  if (!it || it.t < SINCE || it.m < clearedAt) return false;
+  const cur = items.get(it.id);
+  if (cur && cur.m >= it.m) return false;
+  if (cur && cur.img === it.img && imgs.has(cur)) imgs.set(it, imgs.get(cur));   // same picture: no need to decode it again
+  items.delete(it.id); items.set(it.id, it);             // the last moved piece lies on top
+  if (held[it.id]) delete held[it.id];
+  dirty = true;
+  return true;
+}
+function publishItem(it) {
+  if (client && client.connected) client.publish(ROOM + '/item/' + it.id, JSON.stringify(it), { retain: true, qos: 0 });
+}
+function restoreToRelay() { for (const it of items.values()) if (!relaySeen.has(it.id)) publishItem(it); }
+
+// the temporary "clear" button, far below the hole: first click "sure?", second click (within 3 s) empties the gallery for everyone
+function clearGallery() {
+  const t = Date.now();
+  for (const id of new Set([...items.keys(), ...relaySeen])) if (client && client.connected) client.publish(ROOM + '/item/' + id, '', { retain: true, qos: 0 });
+  if (client && client.connected) client.publish(ROOM + '/cleared', JSON.stringify({ t }), { retain: true, qos: 0 });
+  wasCleared(t);
+}
+function wasCleared(t) {                                 // forget every piece last moved before t, and every trace
+  if (!(t > clearedAt)) return;
+  clearedAt = t;
+  try { localStorage.setItem('antsCleared', String(t)); } catch (e) {}
+  for (const [id, it] of items) if (it.m < t) items.delete(id);
+  if (ant && ant.carry && ant.carry.id && ant.carry.m < t) ant.carry = null;
+  held = {}; dirty = true;
+  ph.clear();                                            // the ground is bare again: no pheromone traces
+}
+let clearBtn = null, tracesBtn = null, clearArmed = 0;
+function makeButton(label, onClick) {
+  const b = document.createElement('button');
+  b.textContent = label;
+  Object.assign(b.style, { position: 'fixed', padding: '3px 9px', border: '1px solid #c99a86', borderRadius: '10px',
+    background: 'transparent', color: '#c99a86', font: '10px Helvetica', cursor: 'pointer', opacity: '0.45', whiteSpace: 'nowrap' });
+  b.addEventListener('mousedown', e => e.stopPropagation());
+  b.addEventListener('click', e => { e.stopPropagation(); onClick(); });
+  document.body.appendChild(b);
+  return b;
+}
+function makeClearButton() {
+  clearBtn = makeButton('clear all', () => {             // words, images and traces: asks "sure?" first
+    if (millis() < clearArmed) { clearArmed = 0; clearGallery(); }
+    else clearArmed = millis() + 3000;
+  });
+  tracesBtn = makeButton('clear traces', clearTraces);   // only the pheromone traces: at once
+}
+function clearTraces() {                                 // for every gallery open now (the traces are not kept anyway)
+  ph.clear();
+  send('traces', {});
+}
+function placeClearButton() {                            // they stay far below the hole, discreet (for the makers only)
+  if (!clearBtn) return;
+  const armed = millis() < clearArmed, x = HOLE.x - cam.x, y = HOLE.y - cam.y + 320;
+  clearBtn.textContent = armed ? 'sure?' : 'clear all';
+  clearBtn.style.color = armed ? '#ffb48a' : '#c99a86';
+  clearBtn.style.opacity = armed ? '1' : '0.45';
+  clearBtn.style.left = (x - 70) + 'px'; clearBtn.style.top = y + 'px';
+  tracesBtn.style.left = (x + 6) + 'px'; tracesBtn.style.top = y + 'px';
+}
+
+function loadKept() {
+  const get = k => { try { return JSON.parse(localStorage.getItem(k) || '[]'); } catch (e) { return []; } };
+  try { localStorage.removeItem('antsGallery'); } catch (e) {}   // the first gallery (words only): gone
+  for (const it of get('antsGallery2')) upsert(it);
+  dirty = true;                                          // rewrite the copy without the forgotten pieces
+}
+function saveKept() {
+  if (!dirty) return;
+  dirty = false;
+  let list = [...items.values()];
+  while (list.length) {                                  // if the browser is full, the oldest pieces go first
+    try { localStorage.setItem('antsGallery2', JSON.stringify(list)); return; }
+    catch (e) { list = list.slice(Math.ceil(list.length / 4)); }
+  }
+}
+
+// ---------- 2. THE WAY OUT: the hole leads to the real web, through the browser extension (extension/) ----------
+// The extension marks this page (data-ants-ext). The gallery hands it the ant and what it carries; the ant comes back the same way.
+const hasExtension = () => document.documentElement.hasAttribute('data-ants-ext');
+let anywhereOpen = false, pendingBack = null;           // anywhereOpen: the ant is in the hole without the extension
+window.addEventListener('message', e => { if (e.source === window && e.data && e.data.antsBack) pendingBack = e.data.antsBack; });   // the ant comes back from the web
+const SEARCH = 'https://www.google.com/';                // where the hole leads: a search engine, then anywhere
+
+function intoHole() {                                    // the ant goes down the hole: it comes out on the search engine
+  if (!hasExtension()) { anywhereOpen = true; return; }  // without the extension, the hole only says how to go further
+  goTo(SEARCH, ant.carry);
+  ant.carry = null;
+}
+function closeAnywhere() { anywhereOpen = false; }
+function goTo(url, carry) {                              // the extension opens the site; the ant (and what it carries) goes there
+  if (hasExtension()) window.postMessage({ antsGo: { url, carry: carry || null } }, '*');
+  else window.open(url, '_blank');
+}
+function drawNoExtension() {
+  if (!anywhereOpen || hasExtension()) return;           // no extension: say how to go further
+  const x = HOLE.x - cam.x - 116, y = HOLE.y - cam.y - 84;
+  noStroke(); fill(255, 244, 236); rect(x, y, 232, 52, 10);
+  fill(40); textStyle(BOLD); textSize(11); text('To go further, install the ants.', x + 12, y + 20); textStyle(NORMAL);
+  fill(110); textSize(9); text('Chrome: load the extension/ folder', x + 12, y + 36);
+}
+function antCameBack() {                                 // back from the real web, at the hole, with what the ant took there
+  if (!pendingBack || !ant) return;
+  const c = pendingBack.carry;
+  ant.x = HOLE.x; ant.y = HOLE.y; ant.lock = { x: HOLE.x, y: HOLE.y };
+  ant.carry = !c ? null : typeof c === 'string' ? { kind: 'text', text: c } : c;
+  pendingBack = null;
+}
+function drawHoleArrow() {                               // far from the hole: an arrow at the edge shows the way
+  const sx = HOLE.x - cam.x, sy = HOLE.y - cam.y;
+  if (sx > 0 && sx < width && sy > 0 && sy < height) return;
+  const dx = sx - width / 2, dy = sy - height / 2, k = min((width / 2 - 26) / abs(dx || 1e-6), (height / 2 - 26) / abs(dy || 1e-6));
+  push(); translate(width / 2 + dx * k, height / 2 + dy * k); rotate(atan2(dy, dx));
+  noStroke(); fill(246, 223, 210, 170); triangle(9, 0, -6, -6, -6, 6);
+  pop();
+}
+
+// ---------- 3. THE PIECES IN THE GALLERY ----------
+const imgs = new WeakMap();                              // a decoded picture for each piece
+function imgOf(it) {
+  let im = imgs.get(it);
+  if (!im) { im = new Image(); im.src = it.img; imgs.set(it, im); }
+  return im.complete && im.naturalWidth ? im : null;
+}
+// a cut-out keeps its own colours, with a thin white line all around its shape, like paper cut with scissors
+const EDGE = 2, outlines = new Map();                    // line width (CSS px); one outlined picture per cut-out
+function outlinedOf(it) {
+  let o = outlines.get(it.img);
+  if (o) return o;
+  const im = imgOf(it);
+  if (!im) return null;
+  const f = im.naturalWidth / it.w, p = Math.ceil(EDGE * f);
+  const c = document.createElement('canvas'), x = c.getContext('2d');
+  c.width = im.naturalWidth + 2 * p; c.height = im.naturalHeight + 2 * p;
+  for (let a = 0; a < 16; a++) x.drawImage(im, p + Math.cos(a * Math.PI / 8) * p, p + Math.sin(a * Math.PI / 8) * p);   // the shape, grown a little
+  x.globalCompositeOperation = 'source-in'; x.fillStyle = '#ffffff'; x.fillRect(0, 0, c.width, c.height);   // ...made white
+  x.globalCompositeOperation = 'source-over'; x.drawImage(im, p, p);                                         // the cut-out on top
+  o = { c, pad: p / f }; outlines.set(it.img, o);
+  return o;
+}
+
+function boxOf(it) {
+  let w = it.w, h = it.h;
+  if (it.kind === 'text') { textSize(11); w = textWidth(it.text) + 4; h = 14; }
+  return { x: it.x - w / 2, y: it.y - h / 2, w, h };
+}
+const siteOf = it => { try { return new URL(it.src).hostname.replace(/^www\./, ''); } catch (e) { return ''; } };
+const isCarried = it => held[it.id] || (ant.carry && ant.carry.id === it.id);
+
+function itemUnderHead() {
+  const h = ant.head(), list = [...items.values()];
+  for (let i = list.length - 1; i >= 0; i--) {           // the one on top first
+    const it = list[i], b = boxOf(it);
+    if (!isCarried(it) && h.x > b.x - 2 && h.x < b.x + b.w + 2 && h.y > b.y - 2 && h.y < b.y + b.h + 2) return it;
+  }
+  return null;
+}
+
+function updateDwell() {                                 // staying on a piece: it lights up, then the ant goes to its site
+  const it = ant.carry ? null : itemUnderHead(), id = it ? it.id : null;
+  if (id !== dwell.id) { dwell.id = id; dwell.t = millis(); if (!id) dwell.done = null; }
+  if (it && it.src && dwell.done !== id && millis() - dwell.t > DWELL) { dwell.done = id; goTo(it.src, null); }
+}
+
+function drawItems() {
+  const g = drawingContext;
+  for (const it of items.values()) {
+    if (isCarried(it) || !inView(it.x, it.y)) continue;
+    const b = boxOf(it);
+    if (it.kind === 'text') {
+      noStroke(); fill(LIGHT); textSize(11); textAlign(CENTER, CENTER); text(it.text, it.x, it.y); textAlign(LEFT, BASELINE);
+    } else {
+      const o = outlinedOf(it);
+      if (o) { g.save(); g.shadowColor = 'rgba(0,0,0,0.45)'; g.shadowBlur = 8; g.shadowOffsetY = 2; g.drawImage(o.c, b.x - o.pad, b.y - o.pad, b.w + 2 * o.pad, b.h + 2 * o.pad); g.restore(); }
+    }
+    if (dwell.id === it.id && it.src) {                  // where it comes from; it lights up while the ant stays
+      const p = dwell.done === it.id ? 0 : min(1, (millis() - dwell.t) / DWELL);
+      if (p > 0) { noFill(); stroke(255, 236, 200, 60 + 190 * p); strokeWeight(1 + 2 * p); rect(b.x - 3, b.y - 3, b.w + 6, b.h + 6, 3); noStroke(); }
+      fill('#e3bfae'); textSize(10); textAlign(CENTER, TOP); text(siteOf(it), it.x, b.y + b.h + 6); textAlign(LEFT, BASELINE);
+    }
+  }
+}
+
+// a carried piece, in the ant's mandibles: a word at its size, an image made small
+function drawCarried(c, x, y, angle, alpha) {
+  if (!c || !c.img) return;
+  const o = outlinedOf(c);
+  if (!o) return;
+  const k = c.kind === 'image' ? min(1, 36 / max(c.w, c.h)) : min(1, 18 / c.h);
+  push(); translate(x, y); rotate(angle);
+  drawingContext.globalAlpha = alpha / 255;
+  drawingContext.drawImage(o.c, 15 - o.pad * k, -(c.h / 2 + o.pad) * k, (c.w + 2 * o.pad) * k, (c.h + 2 * o.pad) * k);
+  drawingContext.globalAlpha = 1;
+  pop();
+}
+
+// ---------- 4. THE TRACES: pheromones instead of tunnels ----------
+// Lay: every ant leaves a trace where it walks. Reinforce: where several ants pass, the trace grows
+// stronger and glows. Evaporate: it fades with time, so an abandoned path disappears.
+const PH_CELL = 8, PH_TAU = 10 * 60 * 1000, PH_MAX = 12;   // cell size, fading time (10 min), strongest
+let ph = new Map();
+
+function colorFor(id) { let h = 0; for (const c of String(id)) h = (h * 31 + c.charCodeAt(0)) >>> 0; return PALETTE[h % PALETTE.length]; }
+
+function trace(x, y, id) {
+  const cx = floor(x / PH_CELL), cy = floor(y / PH_CELL), key = cx + ',' + cy, now = Date.now();
+  let c = ph.get(key);
+  if (c && c.id === id && now - c.t < 60000) return;     // the same ant on the same spot does not count twice
+  if (!c) { c = { x: cx * PH_CELL + PH_CELL / 2, y: cy * PH_CELL + PH_CELL / 2, s: 0, t: now }; ph.set(key, c); }
+  c.s = min(PH_MAX, c.s * Math.exp(-(now - c.t) / PH_TAU) + 1);
+  c.t = now; c.id = id; c.col = colorFor(id);
+}
+
+// lay a trace all along a path (for the other ants)
+function traceLine(x1, y1, x2, y2, id) {
+  const n = max(1, ceil(dist(x1, y1, x2, y2) / 4));
+  if (n > 200) return;                                   // a jump (came back through the hole): no trace
+  for (let i = 0; i <= n; i++) trace(lerp(x1, x2, i / n), lerp(y1, y2, i / n), id);
+}
+
+function drawTraces() {
+  const g = drawingContext, now = Date.now();
+  for (const [k, c] of ph) {
+    const s = c.s * Math.exp(-(now - c.t) / PH_TAU);
+    if (s < 0.05) { ph.delete(k); continue; }
+    if (!inView(c.x, c.y, 20)) continue;
+    g.fillStyle = c.col;
+    g.globalAlpha = min(0.9, 0.15 + s * 0.2);
+    g.beginPath(); g.arc(c.x, c.y, 1.5 + min(3.5, s * 0.6), 0, 7); g.fill();
+    if (s > 3) { g.globalAlpha = min(0.25, (s - 3) * 0.04); g.beginPath(); g.arc(c.x, c.y, 9, 0, 7); g.fill(); }   // a busy path glows
+  }
+  g.globalAlpha = 1;
+}
+
+// ---------- 5. THE ANT ----------
+class Ant {
+  constructor() {
+    this.x = HOLE.x;
+    this.y = HOLE.y - 120;
+    this.angle = -HALF_PI;
+    this.step = 0;           // to animate the legs
+    this.space = 'nest';     // always the gallery here (the real web is the extension's)
+    this.carry = null;       // carried piece
+    this.lock = null;        // the ant stands at the hole: it must walk away before the hole opens again
+  }
+
+  head() {
+    return { x: this.x + cos(this.angle) * 9, y: this.y + sin(this.angle) * 9 };
+  }
+
+  update() {
+    // turn smoothly towards the mouse and move forward (the gallery has no edge)
+    const tx = mouseX + cam.x, ty = mouseY + cam.y, d = dist(this.x, this.y, tx, ty);
+    if (mouseSeen && d > 3) {
+      const target = atan2(ty - this.y, tx - this.x);
+      this.angle += atan2(sin(target - this.angle), cos(target - this.angle)) * 0.25;
+      const speed = keyIsDown(SHIFT) ? min(d * 0.3, 11) : min(d * 0.08, 3);   // Shift: turbo, about 4 times faster
+      this.x += cos(this.angle) * speed;
+      this.y += sin(this.angle) * speed;
+      this.step += speed * 0.5;
+    }
+
+    trace(this.x, this.y, MY_ID);   // the ant leaves a trace wherever it walks
+
+    if (this.lock && dist(this.x, this.y, this.lock.x, this.lock.y) > 34) { this.lock = null; closeAnywhere(); }
+    if (!this.lock && dist(this.x, this.y, HOLE.x, HOLE.y) < HOLE.r) { this.lock = { x: HOLE.x, y: HOLE.y }; intoHole(); }
+  }
+
+  draw() {
+    const c = this.carry;
+    drawAnt(this.x, this.y, this.angle, this.step, c && !c.img ? c.text : null, this.space, 255);
+    drawCarried(c, this.x, this.y, this.angle, 255);
+  }
+}
+
+// draws an ant (mine or someone else's)
+let antArt = null;
+// cuts the drawing into body, legs and antennae: works on any RGBA array (shared by the browser and this test)
+function cutAnt(w, h, px) {
+  const A = new Uint8Array(w * h), cx = 0.494 * w, cy = 0.436 * h, headY = 0.367 * h;
+  for (let i = 0; i < w * h; i++) A[i] = Math.max(0, Math.min(255, (255 - (px[i * 4] + px[i * 4 + 1] + px[i * 4 + 2]) / 3) * 1.4));
+  const isBody = (x, y) => x > 0.42 * w && x < 0.569 * w && y > 0.218 * h && y < 0.72 * h;
+  const lab = new Int16Array(w * h).fill(-1), comps = [];
+  for (let i = 0; i < w * h; i++) {
+    const x0 = i % w, y0 = (i / w) | 0;
+    if (A[i] < 20 || lab[i] !== -1 || isBody(x0, y0)) continue;
+    const id = comps.length, list = [], st = [i]; lab[i] = id;
+    while (st.length) {
+      const j = st.pop(), x = j % w, y = (j / w) | 0; list.push(j);
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy, k = ny * w + nx;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h || lab[k] !== -1 || A[k] < 20 || isBody(nx, ny)) continue;
+        lab[k] = id; st.push(k);
+      }
+    }
+    comps.push(list);
+  }
+  const parts = [];
+  for (const list of comps) {
+    if (list.length < 0.001 * w * h) continue;          // specks stay with the body
+    let best = list[0];
+    for (const j of list) if (Math.abs(j % w - cx) < Math.abs(best % w - cx)) best = j;
+    const p = { list, px: best % w, py: (best / w) | 0 };
+    p.side = p.px < cx ? -1 : 1; p.antenna = p.py < headY;
+    parts.push(p);
+  }
+  const used = new Set();
+  for (const p of parts) for (const j of p.list) used.add(j);
+  const body = [];
+  for (let i = 0; i < w * h; i++) if (!used.has(i) && A[i] >= (isBody(i % w, (i / w) | 0) ? 8 : 20)) body.push(i);
+  for (const s of [-1, 1]) parts.filter(p => !p.antenna && p.side === s).sort((a, b) => a.py - b.py)
+    .forEach((p, i) => p.group = (i + (s < 0 ? 0 : 1)) % 2);   // two tripods: left front, right middle, left back move together
+  return { w, h, cx, cy, A, body, parts };
+}
+
+function loadAntArt() {
+  loadImage('ant.png', img => {
+    img.resize(0, 160); img.loadPixels();
+    const r = cutAnt(img.width, img.height, img.pixels), cols = { dark: [25, 22, 20], light: [246, 223, 210] };
+    const make = (idx, rgb) => {
+      const im = createImage(r.w, r.h); im.loadPixels();
+      for (const i of idx) { im.pixels[i * 4] = rgb[0]; im.pixels[i * 4 + 1] = rgb[1]; im.pixels[i * 4 + 2] = rgb[2]; im.pixels[i * 4 + 3] = r.A[i]; }
+      im.updatePixels(); return im;
+    };
+    const art = { cx: r.cx, cy: r.cy, k: 46 / r.h, body: {}, parts: r.parts.map(p => ({ px: p.px, py: p.py, side: p.side, antenna: p.antenna, group: p.group, img: {} })) };
+    for (const c in cols) { art.body[c] = make(r.body, cols[c]); r.parts.forEach((p, i) => art.parts[i].img[c] = make(p.list, cols[c])); }
+    antArt = art;
+  }, () => {});                                          // without the drawing, the old little ant is drawn
+}
+
+function drawAnt(x, y, angle, step, carry, space, alpha) {
+  push();
+  translate(x, y);
+  rotate(angle);
+  if (antArt) {
+    const c = space === 'nest' || space === 'map' ? 'light' : 'dark', s = sin(step * 0.25) * 0.3, t = millis() / 450;
+    push(); rotate(HALF_PI); scale(antArt.k); translate(-antArt.cx, -antArt.cy);
+    drawingContext.globalAlpha = alpha / 255;
+    image(antArt.body[c], 0, 0);
+    for (const p of antArt.parts) {                      // legs swing in two tripods; antennae sway even at rest
+      const a = p.antenna ? 0.09 * sin(t + p.side * 1.3) : p.side * (p.group ? s : -s);
+      push(); translate(p.px, p.py); rotate(a); translate(-p.px, -p.py); image(p.img[c], 0, 0); pop();
+    }
+    drawingContext.globalAlpha = 1;
+    pop();
+    if (carry) {
+      noStroke(); const col = color(space === 'nest' || space === 'map' ? LIGHT : RED); col.setAlpha(alpha); fill(col);
+      textSize(10); textAlign(LEFT, CENTER); text(carry, 17, 0); textAlign(LEFT, BASELINE);
+    }
+    pop();
+    return;
+  }
+
+  if (carry) {                         // the word in its mandibles
+    noStroke();
+    const c = color(space === 'nest' ? LIGHT : RED);
+    c.setAlpha(alpha);
+    fill(c);
+    textSize(10);
+    textAlign(LEFT, CENTER);
+    text(carry, 10, 0);
+    textAlign(LEFT, BASELINE);
+  }
+
+  stroke(17, alpha);                   // three strokes for the legs
+  const o = sin(step) * 1.5;
+  for (let i = -1; i <= 1; i++) line(i * 3 - o, -6, i * 3 + o, 6);
+
+  noStroke();                          // an oval for the body
+  fill(17, alpha);
+  ellipse(0, 0, 14, 5);
+  pop();
+}
+
+// ---------- 6. ACTIONS ----------
+function mousePressed(e) {
+  if (e && e.target && /^(INPUT|BUTTON)$/.test(e.target.tagName)) return;   // clicking the clear button
+  if (ant.carry) {                                       // put it down where the ant's head is
+    const c = ant.carry, h = ant.head();
+    const it = clean({ ...c, id: c.id || newId(), x: round(h.x), y: round(h.y), t: c.t || Date.now(), m: Date.now() });
+    ant.carry = null;
+    if (!it) return;
+    upsert(it); publishItem(it);
+    dwell = { id: it.id, t: millis(), done: it.id };    // just put down: the ant does not leave for its site
+  } else {
+    const it = itemUnderHead();                          // pick up any piece
+    if (it) { ant.carry = it; dwell = { id: null, t: 0, done: null }; }
+  }
+}
+
+// ---------- 7. THE OTHER ANTS (network) ----------
+// A public relay server (MQTT) passes messages between browsers.
+// Everyone in the same "room" sees the same ants and the same gallery.
+// To change room: add ?room=something at the end of the address.
+const params = new URLSearchParams(location.search);
+const BROKER = params.get('broker') || 'wss://broker.emqx.io:8084/mqtt';
+const ROOM = 'head-mediadesign-ants/' + (params.get('room') || 'galerie');
+const MY_ID = Math.random().toString(36).slice(2, 8);
+let client;
+
+function connectNetwork() {
+  if (typeof mqtt === 'undefined') return;   // library not loaded: play alone
+  client = mqtt.connect(BROKER, {
+    clientId: 'ant-' + MY_ID,
+    // if I close the page, the server tells the others
+    will: { topic: ROOM + '/leave', payload: MY_ID, qos: 0, retain: false }
+  });
+  client.on('connect', () => { client.subscribe(ROOM + '/#'); setTimeout(restoreToRelay, 5000); });
+  client.on('message', (topic, payload) => {
+    const kind = topic.slice(ROOM.length + 1).split('/')[0];
+    if (kind === 'w') return;                            // ants on the real web (extension): not in this page
+    if (kind === 'leave') { removeOther(payload.toString()); return; }
+    if (!payload.length) {                               // a piece wiped from the relay (by "clear"): gone here too
+      if (kind === 'item') { const id = topic.split('/').pop(); if (items.delete(id)) dirty = true; }
+      return;
+    }
+    let m; try { m = JSON.parse(payload.toString()); } catch (e) { return; }
+    if (kind === 'item') {
+      if (m && m.id) relaySeen.add(m.id);
+      if (m && !(+m.t >= SINCE)) { client.publish(topic, '', { retain: true, qos: 0 }); return; }   // from before the gallery was emptied: wipe it
+      upsert(m); return;
+    }
+    if (kind === 'cleared') { if (m) wasCleared(+m.t); return; }
+    if (kind === 'gallery') { client.publish(topic, '', { retain: true, qos: 0 }); return; }   // the first gallery (words only): wipe it
+    if (m.id === MY_ID) return;        // my own messages
+    if (kind === 'state') receiveState(m);
+    if (kind === 'traces') ph.clear();                 // someone pressed "clear traces"
+  });
+}
+
+function send(kind, data) {
+  if (client && client.connected) {
+    client.publish(ROOM + '/' + kind, JSON.stringify({ id: MY_ID, ...data }));
+  }
+}
+
+// I send where my ant is, and which piece it carries (the others then see it in its mandibles)
+function sendState() {
+  const c = ant.carry;
+  send('state', {
+    x: round(ant.x),
+    y: round(ant.y),
+    a: round(ant.angle * 100) / 100,
+    s: ant.space,
+    c: c ? (c.text || (c.kind === 'image' ? '▧' : '')) : null,
+    h: c && c.id && items.has(c.id) ? c.id : undefined
+  });
+}
+
+// I receive where someone else's ant is
+function receiveState(m) {
+  let o = others[m.id];
+  if (!o) o = others[m.id] = { x: m.x, y: m.y, angle: m.a, step: 0, tx: m.x, ty: m.y, space: m.s };
+  // their traces are laid on my screen too
+  if (m.s === 'nest' && o.space === 'nest') traceLine(o.tx, o.ty, m.x, m.y, m.id);
+  if (o.h !== m.h) { if (o.h && held[o.h] === m.id) delete held[o.h]; if (m.h) held[m.h] = m.id; }
+  Object.assign(o, { tx: m.x, ty: m.y, ta: m.a, space: m.s, carry: m.c, h: m.h, last: millis() });
+}
+function removeOther(id) {
+  const o = others[id];
+  if (o && o.h && held[o.h] === id) delete held[o.h];  // what it carried goes back to its place
+  delete others[id];
+}
+
+// between two messages, the other ants glide towards their last position
+function updateOthers() {
+  for (const id in others) {
+    const o = others[id];
+    if (millis() - o.last > 5000) { removeOther(id); continue; }   // left without notice
+    const nx = lerp(o.x, o.tx, 0.2), ny = lerp(o.y, o.ty, 0.2);
+    o.step += dist(o.x, o.y, nx, ny) * 0.5;
+    o.x = nx;
+    o.y = ny;
+    o.angle += atan2(sin(o.ta - o.angle), cos(o.ta - o.angle)) * 0.2;
+  }
+}
+
+function drawOthers() {
+  for (const id in others) {
+    const o = others[id];
+    if (o.space !== 'nest' || !inView(o.x, o.y)) continue;
+    const it = o.h && items.get(o.h);
+    drawAnt(o.x, o.y, o.angle, o.step, it && it.img ? null : o.carry, 'nest', 130);
+    if (it) drawCarried(it, o.x, o.y, o.angle, 130);
+  }
+}
+
+function drawCounter() {
+  const n = Object.keys(others).length + 1, v = document.documentElement.getAttribute('data-ants-ext');
+  noStroke();
+  textSize(10); textAlign(LEFT, TOP);                    // which extension is with this page (the gallery needs galerie/extension, 0.3 or later)
+  if (!v) { fill('#c99a86'); text('no ant extension', 12, 10); }
+  else if (!/^0\.([3-9]|\d\d)/.test(v)) { fill('#ffb48a'); text('old ant extension (' + v + '): load galerie/extension in chrome://extensions', 12, 10); }
+  else { fill('#c99a86'); text('extension ' + v, 12, 10); }
+  fill('#c99a86');
+  textSize(10);
+  textAlign(RIGHT, TOP);
+  text(n + (n > 1 ? ' ants here' : ' ant here'), width - 12, 10);
+  textAlign(LEFT, BASELINE);
+}
+</script>
+</body>
+</html>
