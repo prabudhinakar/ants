@@ -73,6 +73,7 @@ function saveSoon() {
   }, 2000);
 }
 function upsertItem(it) {
+  clearOfHoles(it);                                      // whoever put it here (an ant, a bot): never over a hole
   const cur = items.get(it.id);
   if (cur && cur.m >= it.m) return false;
   items.delete(it.id); items.set(it.id, it);              // the last moved piece lies on top
@@ -389,12 +390,19 @@ function planHour(b, from) {                             // 2 words and 2 pictur
 }
 const t0 = Date.now();
 for (const b of bots) { planHour(b, t0); b.jobs.push({ kind: 'word', due: t0 + 20000 + Math.random() * 90000 }, { kind: 'image', due: t0 + 60000 + Math.random() * 120000 }); b.nextHour = t0 + HOUR; }
-function botSpot() { for (;;) { const a = Math.random() * 6.28, r = 190 + Math.random() * 650, x = Math.cos(a) * r, y = Math.sin(a) * r * 0.8; if (Math.hypot(x + 560, y + 340) > 200) return { x, y }; } }
+function botSpot(w = 60, h = 14) {                         // a place where the whole piece (a big picture too) keeps clear of both holes
+  const far = Math.max(w, h) / 2;
+  for (let n = 0; n < 400; n++) {
+    const a = Math.random() * 6.28, r = 190 + Math.random() * (650 + far), x = Math.cos(a) * r, y = Math.sin(a) * r * 0.8;
+    if (HOLES.every(H => Math.hypot(Math.max(Math.abs(x - H.x) - w / 2, 0), Math.max(Math.abs(y - H.y) - h / 2, 0)) >= CLEAR + 20)) return { x, y };
+  }
+  return { x: 0, y: 1400 + far };
+}
 async function botJob(b, kind) {
   b.working = true;
   try {
     const p = kind === 'word' ? await wordPiece() : await imagePiece();
-    if (p) { b.drop = botSpot(); b.piece = p; b.carry = p.kind === 'text' ? p.text : '▧'; }
+    if (p) { b.drop = botSpot(p.kind === 'image' ? p.w : Math.max(20, (p.text || '').length * 6.2 + 4), p.kind === 'image' ? p.h : 14); b.piece = p; b.carry = p.kind === 'text' ? p.text : '▧'; }
     else b.jobs.push({ kind, due: Date.now() + 5 * 60 * 1000 });   // nothing found: try again later
   } catch (e) { console.log('bot job', e.message); b.jobs.push({ kind, due: Date.now() + 5 * 60 * 1000 }); }
   b.working = false;
