@@ -2,12 +2,13 @@
 <html lang="en" data-ants-game>
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Ants Playing the Web — the nest</title>
 <link rel="icon" href="data:,">
 <script src="https://cdn.jsdelivr.net/npm/p5@1.9.4/lib/p5.min.js"></script>
+<script src="/soil.js"></script>
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #b9895f; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #b9895f; touch-action: none; overscroll-behavior: none; -webkit-user-select: none; user-select: none; }
   canvas { display: block; }
   #get { position: fixed; left: 14px; bottom: 14px; width: 292px; padding: 12px 14px 12px; border-radius: 12px; background: rgba(58,29,12,0.92); color: #f6dfd2;
          font: 12px/1.45 Helvetica, Arial, sans-serif; box-shadow: 0 4px 18px rgba(0,0,0,0.3); display: none; }
@@ -15,6 +16,9 @@
   #get a.dl { display: inline-block; margin: 8px 0 6px; padding: 7px 14px; border-radius: 16px; background: #f6dfd2; color: #3a1d0c; text-decoration: none; font-weight: bold; }
   #get ol { margin: 4px 0 0 16px; padding: 0; color: #e3bfae; font-size: 11px; }
   #get .x { position: absolute; right: 8px; top: 4px; cursor: pointer; opacity: .6; font-size: 16px; }
+  #stick { position: fixed; left: 22px; bottom: 30px; width: 128px; height: 128px; border-radius: 50%; background: rgba(255,244,220,0.18); border: 2px solid rgba(58,29,12,0.35); touch-action: none; display: none; }
+  #stick i { position: absolute; left: 39px; top: 39px; width: 50px; height: 50px; border-radius: 50%; background: rgba(58,29,12,0.55); }
+  #tilt { position: fixed; right: 18px; bottom: 36px; padding: 8px 13px; border-radius: 16px; border: 1px solid rgba(58,29,12,0.5); background: rgba(255,244,220,0.25); color: #3a1d0c; font: 11px Helvetica, Arial, sans-serif; display: none; }
   #toast { position: fixed; left: 50%; top: 16px; transform: translateX(-50%); padding: 8px 14px; border-radius: 12px; background: rgba(58,29,12,0.92); color: #f6dfd2;
            font: 12px Helvetica, Arial, sans-serif; display: none; }
   #toast a { color: #ffd9b8; }
@@ -22,6 +26,8 @@
 </head>
 <body>
 <div id="get"></div>
+<div id="stick" data-ui><i></i></div>
+<button id="tilt" data-ui></button>
 <div id="toast"></div>
 <script>
 // The nest: an endless ground, and the real web through the plugin (extension/).
@@ -37,7 +43,7 @@ const PRINT_COLS = ['#6b2f14', '#4a3320', '#7d4a22', '#3b2a1f', '#5e3b2a', '#8a3
 const HOLE = { x: 0, y: 0, r: 20 };          // the way out to the real web
 const CREDITS = { x: -560, y: -340, r: 20 }; // the way to the credits page
 const DWELL = 1000;                          // staying this long on a piece takes the ant to its site
-const AREA = 150 * 110;                      // every image has this surface (whole, with its own proportions)
+const TOUCH = matchMedia('(pointer: coarse)').matches || new URLSearchParams(location.search).has('touch');   // a phone or tablet: a joystick (or tilt) instead of a mouse
 const SEARCH = 'https://www.google.com/';    // where the hole leads
 
 // ---------- STATE ----------
@@ -48,6 +54,7 @@ let others = {};           // the other ants, by id
 let cam = { x: 0, y: 0 };  // the top-left corner of the view
 let dwell = { id: null, t: 0, done: null };
 let mouseSeen = false;     // the ant waits until the mouse is on the page
+let soilPat = null, webA = 0;   // the earth texture; how visible the web hole is (it only shows when the plugin is here)
 const ME = Math.random().toString(36).slice(2, 8);
 const params = new URLSearchParams(location.search);
 
@@ -57,6 +64,8 @@ function setup() {
   ant = new Ant();
   cam.x = ant.x - width / 2; cam.y = ant.y - height / 2;
   loadAntArt();
+  soilPat = drawingContext.createPattern(makeSoil(EARTH), 'repeat');
+  if (TOUCH) makeTouchControls();
   makeAdminButtons();
   connect();
   getPlugin();
@@ -77,16 +86,20 @@ function draw() {
   cam.x = lerp(cam.x, ant.x - width / 2, 0.12);
   cam.y = lerp(cam.y, ant.y - height / 2, 0.12);
 
+  webA += ((hasExtension() ? 1 : 0) - webA) * 0.06;   // the web hole fades in when the plugin is found
   background(EARTH);
   push(); translate(-round(cam.x), -round(cam.y));
+  if (soilPat) { drawingContext.fillStyle = soilPat; drawingContext.fillRect(round(cam.x), round(cam.y), width + 2, height + 2); }
   drawPrints();
-  drawHole(HOLE, 'the web'); drawHole(CREDITS, 'credits');
+  if (webA > 0.02) drawHole(HOLE, 'the web', webA);
+  drawHole(CREDITS, 'credits', 1);
   drawItems();
   drawOthers();
   ant.draw();
   pop();
 
-  drawArrow(HOLE, 'the web'); drawArrow(CREDITS, 'credits');
+  if (webA > 0.02) drawArrow(HOLE, 'the web', webA);
+  drawArrow(CREDITS, 'credits', 1);
   placeAdminButtons();
   drawCounter();
 }
@@ -94,17 +107,16 @@ const inView = (x, y, m = 200) => x > cam.x - m && x < cam.x + width + m && y > 
 
 // ---------- 1. THE PIECES ----------
 const newId = () => ME + '-' + Date.now().toString(36);
-const ID_OK = /^[\w-]{1,64}$/, IMG_OK = /^data:image\/(png|jpeg|webp);base64,/;
+const ID_OK = /^[\w-]{1,64}$/, IMG_OK = /^data:image\/(png|jpeg|webp);base64,/, FULL_OK = /^\/img\/[\w.-]{1,64}$/;
 function clean(r) {                                      // a piece from elsewhere: keep only what is expected
   if (!r || !ID_OK.test(r.id) || !isFinite(r.x) || !isFinite(r.y)) return null;
   const it = { id: r.id, kind: r.kind === 'image' ? 'image' : r.kind === 'word' ? 'word' : 'text',
     text: String(r.text || '').slice(0, 60), x: +r.x, y: +r.y, t: +r.t || 0, m: +r.m || 0 };
   if (it.kind !== 'text') {
-    if (typeof r.img !== 'string' || !IMG_OK.test(r.img) || r.img.length > 400000) it.kind = 'text';
-    else {
-      it.img = r.img; it.w = constrain(+r.w || 20, 2, 400); it.h = constrain(+r.h || 14, 2, 400);
-      if (it.kind === 'image') { const q = it.w / it.h; it.w = round(constrain(Math.sqrt(AREA * q), 20, 400)); it.h = round(constrain(Math.sqrt(AREA / q), 20, 400)); }
-    }
+    const okImg = typeof r.img === 'string' && IMG_OK.test(r.img) && r.img.length <= 400000;
+    const okFull = it.kind === 'image' && typeof r.full === 'string' && FULL_OK.test(r.full);
+    if (!okImg && !okFull) it.kind = 'text';
+    else { if (okImg) it.img = r.img; if (okFull) it.full = r.full; it.w = constrain(+r.w || 20, 1, 20000); it.h = constrain(+r.h || 14, 1, 20000); }   // the size it had: the pixels are kept
   }
   if (typeof r.src === 'string' && /^https?:\/\//.test(r.src)) it.src = r.src.slice(0, 2000);
   if (it.kind === 'text' && !it.text) return null;
@@ -115,7 +127,7 @@ function upsert(r) {                                     // add a piece, or move
   if (!it) return false;
   const cur = items.get(it.id);
   if (cur && cur.m >= it.m) return false;
-  if (cur && cur.img === it.img && imgs.has(cur)) imgs.set(it, imgs.get(cur));   // same picture: no need to decode it again
+  if (cur && cur.img === it.img && cur.full === it.full && imgs.has(cur)) imgs.set(it, imgs.get(cur));   // same picture: no need to decode it again
   items.delete(it.id); items.set(it.id, it);             // the last moved piece lies on top
   if (held[it.id]) delete held[it.id];
   return true;
@@ -124,57 +136,73 @@ function upsert(r) {                                     // add a piece, or move
 // ---------- 2. THE WAYS OUT ----------
 // The extension marks this page (data-ants-ext). The nest hands it the ant and what it carries; the ant comes back the same way.
 const hasExtension = () => document.documentElement.hasAttribute('data-ants-ext');
-let anywhereOpen = false, pendingBack = null;
+let pendingBack = null;
 window.addEventListener('message', e => { if (e.source === window && e.data && e.data.antsBack) pendingBack = e.data.antsBack; });
 function intoHole() {                                    // the ant goes down the hole: it comes out on the search engine
-  if (!hasExtension()) { anywhereOpen = true; return; }
+  if (!hasExtension()) return;
   const c = ant.carry; ant.carry = null;
   if (c && c.id) { items.delete(c.id); wsend({ t: 'del', id: c.id }); }   // the piece leaves the nest with the ant
   goTo(SEARCH, c ? plain(c) : null);
 }
-function intoCredits() {                                 // the credits are a page of their own; what the ant carries waits for it
-  if (ant.carry) { try { sessionStorage.setItem('antsCarry', JSON.stringify(plain(ant.carry))); } catch (e) {} }
+function intoCredits() {                                 // the credits are a page of their own (ants walk there too); what the ant carries goes with it
+  const c = ant.carry; ant.carry = null;
+  if (c && c.id) { items.delete(c.id); wsend({ t: 'del', id: c.id }); }
+  if (hasExtension()) { window.postMessage({ antsCarry: c ? plain(c) : null }, '*'); setTimeout(() => location.href = '/credits.html', 220); return; }
+  if (c) { try { sessionStorage.setItem('antsCarry', JSON.stringify(plain(c))); } catch (e) {} }
   location.href = '/credits.html';
 }
-const plain = c => ({ kind: c.kind, text: c.text || '', img: c.img, w: c.w, h: c.h, src: c.src });
+function plain(c) {                                      // what travels with the ant: a small preview and the address of the original
+  const o = { kind: c.kind, text: c.text || '', img: c.img, full: c.full, w: c.w, h: c.h, src: c.src };
+  if (o.kind === 'image' && !o.img) o.img = previewOf(c);
+  return o;
+}
+function previewOf(c) {                                  // a small picture, for the ant's mandibles
+  const im = pic(c, true);
+  if (!im) return undefined;
+  try { const k = 72 / Math.max(im.naturalWidth, im.naturalHeight), cv = document.createElement('canvas'); cv.width = Math.max(1, Math.round(im.naturalWidth * Math.min(1, k))); cv.height = Math.max(1, Math.round(im.naturalHeight * Math.min(1, k))); cv.getContext('2d').drawImage(im, 0, 0, cv.width, cv.height); return cv.toDataURL('image/webp', 0.8); }
+  catch (e) { return undefined; }
+}
 function goTo(url, carry) {                              // the extension opens the site; the ant (and what it carries) goes there
   if (hasExtension()) { window.postMessage({ antsGo: { url, carry: carry || null } }, '*'); return; }
   if (!window.open(url, '_blank')) toast('<a href="' + url.replace(/"/g, '') + '" target="_blank" rel="noopener">open ' + url.replace(/^https?:\/\/(www\.)?/, '').slice(0, 40) + '</a>');
 }
-function antCameBack() {                                 // back from the real web, at the hole, with what the ant took there
+function antCameBack() {                                 // back from the real web (or the credits), at the hole, with what the ant took there
   if (!pendingBack || !ant) return;
   const c = pendingBack.carry;
   const from = pendingBack.credits ? CREDITS : HOLE;
-  ant.x = from.x; ant.y = from.y + 40; ant.lock = { x: from.x, y: from.y };
+  ant.x = from.x; ant.y = from.y + 70; ant.lock = { x: from.x, y: from.y, until: millis() + 1800 };   // it comes out a little way from the hole, and the hole stays shut for a moment
   ant.carry = !c ? null : typeof c === 'string' ? { kind: 'text', text: c } : c;
   pendingBack = null;
 }
-function drawHole(h, label) {
+function drawHole(h, label, a) {
   const g = drawingContext;
-  g.save(); g.fillStyle = 'rgba(0,0,0,0.12)'; g.beginPath(); g.arc(h.x, h.y + 3, h.r + 8, 0, 7); g.fill();
+  g.save(); g.globalAlpha = a;
+  g.fillStyle = 'rgba(0,0,0,0.12)'; g.beginPath(); g.arc(h.x, h.y + 3, h.r + 8, 0, 7); g.fill();
   g.fillStyle = '#7a4a28'; g.beginPath(); g.arc(h.x, h.y, h.r + 4, 0, 7); g.fill();       // the rim, a little darker than the ground
   g.fillStyle = '#1f0f06'; g.beginPath(); g.arc(h.x, h.y, h.r, 0, 7); g.fill();
   g.restore();
-  noStroke(); fill(INK); textSize(10); textAlign(CENTER, TOP); text(label, h.x, h.y + h.r + 10); textAlign(LEFT, BASELINE);
+  noStroke(); fill(58, 29, 12, 255 * a); textSize(10); textAlign(CENTER, TOP); text(label, h.x, h.y + h.r + 10); textAlign(LEFT, BASELINE);
 }
-function drawArrow(h, label) {                           // far away: an arrow at the edge shows the way
+function drawArrow(h, label, a) {                        // far away: an arrow at the edge shows the way
   const sx = h.x - cam.x, sy = h.y - cam.y;
   if (sx > 0 && sx < width && sy > 0 && sy < height) return;
   const dx = sx - width / 2, dy = sy - height / 2, k = min((width / 2 - 26) / abs(dx || 1e-6), (height / 2 - 26) / abs(dy || 1e-6));
   const px = width / 2 + dx * k, py = height / 2 + dy * k;
   push(); translate(px, py); rotate(atan2(dy, dx));
-  noStroke(); fill(58, 29, 12, 200); triangle(9, 0, -6, -6, -6, 6);
+  noStroke(); fill(58, 29, 12, 200 * a); triangle(9, 0, -6, -6, -6, 6);
   pop();
-  noStroke(); fill(58, 29, 12, 200); textSize(9); textAlign(px > width / 2 ? RIGHT : LEFT, CENTER);
+  noStroke(); fill(58, 29, 12, 200 * a); textSize(9); textAlign(px > width / 2 ? RIGHT : LEFT, CENTER);
   text(label, px + (px > width / 2 ? -14 : 14), py + (py > height / 2 ? -12 : 12)); textAlign(LEFT, BASELINE);
 }
 
 // ---------- 3. THE PIECES IN THE NEST ----------
-const imgs = new WeakMap();                              // a decoded picture for each piece
-function imgOf(it) {
-  let im = imgs.get(it);
-  if (!im) { im = new Image(); im.src = it.img; imgs.set(it, im); }
-  return im.complete && im.naturalWidth ? im : null;
+const imgs = new WeakMap();                              // piece -> { pre: preview picture, full: the original }
+function pic(it, wantFull) {                             // the best picture of a piece that is ready (the original when it is loaded, else the preview)
+  let e = imgs.get(it);
+  if (!e) { e = { pre: null, full: null }; if (it.img) { e.pre = new Image(); e.pre.src = it.img; } imgs.set(it, e); }
+  if (wantFull && it.full && !e.full) { e.full = new Image(); e.full.src = it.full; }
+  const ok = im => im && im.complete && im.naturalWidth;
+  return ok(e.full) ? e.full : ok(e.pre) ? e.pre : null;
 }
 function boxOf(it) {
   let w = it.w, h = it.h;
@@ -192,9 +220,10 @@ function itemUnderHead() {
   }
   return null;
 }
-function updateDwell() {                                 // staying on a piece: it lights up and a ring fills; if the ant stays, it goes to the site
+function updateDwell() {                                 // standing still on a piece: it lights up and a ring fills; if the ant stays, it goes to the site
   const it = ant.carry ? null : itemUnderHead(), id = it ? it.id : null;
   if (id !== dwell.id) { dwell.id = id; dwell.t = millis(); if (!id) dwell.done = null; }   // leaving the piece starts over
+  else if (id && ant.moved > 0.3) dwell.t = millis();     // walking on it does not count: the ant must stay still
   if (it && it.src && dwell.done !== id && millis() - dwell.t > DWELL) { dwell.done = id; goTo(it.src, null); }
 }
 function drawItems() {
@@ -205,22 +234,22 @@ function drawItems() {
     if (it.kind === 'text') {
       noStroke(); fill(INK); textSize(11); textAlign(CENTER, CENTER); text(it.text, it.x, it.y); textAlign(LEFT, BASELINE);
     } else {
-      const im = imgOf(it);
+      const im = pic(it, true);
       if (im) { g.save(); g.shadowColor = 'rgba(40,20,5,0.4)'; g.shadowBlur = 8; g.shadowOffsetY = 2; g.drawImage(im, b.x, b.y, b.w, b.h); g.restore(); }
     }
     if (lit && it.src) {
       const p = dwell.done === it.id ? 1 : min(1, (millis() - dwell.t) / DWELL);
       noStroke(); fill(255, 244, 220, 70 + 60 * p); rect(b.x - 3, b.y - 3, b.w + 6, b.h + 6, 4);                    // the piece lights up
-      const cx = it.x, cy = b.y - 16;                                                                                 // the ring above it
+      const hd = ant.head(), cx = hd.x, cy = hd.y - 24;                                                                // the ring above the ant's head
       noFill(); strokeWeight(2.5); stroke(58, 29, 12, 70); circle(cx, cy, 16);
       stroke(122, 46, 18); strokeCap(ROUND); if (p > 0.01) arc(cx, cy, 16, 16, -HALF_PI, -HALF_PI + TWO_PI * p);
       noStroke(); fill(INK); textSize(10); textAlign(CENTER, TOP); text(siteOf(it), it.x, b.y + b.h + 6); textAlign(LEFT, BASELINE);
     }
   }
 }
-function drawCarried(c, x, y, angle, alpha) {            // a carried piece, in the ant's mandibles: a word at its size, an image made small
-  if (!c || !c.img) return;
-  const im = imgOf(c);
+function drawCarried(c, x, y, angle, alpha) {            // a carried piece, in the ant's mandibles: small; it gets its own size back when it is put down
+  if (!c || !(c.img || c.full)) return;
+  const im = pic(c, true);
   if (!im) return;
   const k = c.kind === 'image' ? min(1, 36 / max(c.w, c.h)) : min(1, 18 / c.h), g = drawingContext;
   push(); translate(x, y); rotate(angle);
@@ -265,26 +294,38 @@ class Ant {
     this.carry = null;       // carried piece
     this.lock = null;        // the ant stands at a hole: it must walk away before the hole opens again
     this.print = {};
+    this.moved = 0;
   }
   head() { return { x: this.x + cos(this.angle) * 9, y: this.y + sin(this.angle) * 9 }; }
   update() {
-    const tx = mouseX + cam.x, ty = mouseY + cam.y, d = dist(this.x, this.y, tx, ty);
-    if (mouseSeen && d > 3) {
-      const target = atan2(ty - this.y, tx - this.x);
-      this.angle += atan2(sin(target - this.angle), cos(target - this.angle)) * 0.25;
-      const speed = keyIsDown(SHIFT) ? min(d * 0.3, 11) : min(d * 0.08, 3);   // Shift: turbo
-      this.x += cos(this.angle) * speed; this.y += sin(this.angle) * speed; this.step += speed * 0.5;
+    const px = this.x, py = this.y;
+    if (TOUCH) {                                         // joystick or tilt: a direction and a strength
+      const m = Math.hypot(ctl.x, ctl.y);
+      if (m > 0.08) {
+        const target = atan2(ctl.y, ctl.x), speed = min(1, m) * (m > 0.96 ? 6 : 3.2);
+        this.angle += atan2(sin(target - this.angle), cos(target - this.angle)) * 0.25;
+        this.x += cos(this.angle) * speed; this.y += sin(this.angle) * speed; this.step += speed * 0.5;
+      }
+    } else {
+      const tx = mouseX + cam.x, ty = mouseY + cam.y, d = dist(this.x, this.y, tx, ty);
+      if (mouseSeen && d > 3) {
+        const target = atan2(ty - this.y, tx - this.x);
+        this.angle += atan2(sin(target - this.angle), cos(target - this.angle)) * 0.25;
+        const speed = keyIsDown(SHIFT) ? min(d * 0.3, 11) : min(d * 0.08, 3);   // Shift: turbo
+        this.x += cos(this.angle) * speed; this.y += sin(this.angle) * speed; this.step += speed * 0.5;
+      }
     }
+    this.moved = dist(px, py, this.x, this.y);
     stride(this.print, this.x, this.y, this.angle, colorFor(ME));
-    if (this.lock && dist(this.x, this.y, this.lock.x, this.lock.y) > 34) { this.lock = null; anywhereOpen = false; }
+    if (this.lock && dist(this.x, this.y, this.lock.x, this.lock.y) > 60 && (!this.lock.until || millis() > this.lock.until)) this.lock = null;
     if (!this.lock) {
-      if (dist(this.x, this.y, HOLE.x, HOLE.y) < HOLE.r) { this.lock = { x: HOLE.x, y: HOLE.y }; intoHole(); }
+      if (webA > 0.5 && dist(this.x, this.y, HOLE.x, HOLE.y) < HOLE.r) { this.lock = { x: HOLE.x, y: HOLE.y }; intoHole(); }
       else if (dist(this.x, this.y, CREDITS.x, CREDITS.y) < CREDITS.r) { this.lock = { x: CREDITS.x, y: CREDITS.y }; intoCredits(); }
     }
   }
   draw() {
     const c = this.carry;
-    drawAnt(this.x, this.y, this.angle, this.step, c && !c.img ? c.text : null, 255);
+    drawAnt(this.x, this.y, this.angle, this.step, c && !(c.img || c.full) ? c.text : null, 255);
     drawCarried(c, this.x, this.y, this.angle, 255);
   }
 }
@@ -339,8 +380,9 @@ function loadAntArt() {
   }, () => {});
 }
 function drawAnt(x, y, angle, step, carry, alpha) {
+  if (!antArt) return;                                   // no stand-in ant: it appears when its drawing is ready
   push(); translate(x, y); rotate(angle);
-  if (antArt) {
+  {
     const s = sin(step * 0.25) * 0.3, t = millis() / 450;
     push(); rotate(HALF_PI); scale(antArt.k); translate(-antArt.cx, -antArt.cy);
     drawingContext.globalAlpha = alpha / 255;
@@ -352,17 +394,13 @@ function drawAnt(x, y, angle, step, carry, alpha) {
     drawingContext.globalAlpha = 1;
     pop();
     if (carry) { noStroke(); const col = color(INK); col.setAlpha(alpha); fill(col); textSize(10); textAlign(LEFT, CENTER); text(carry, 17, 0); textAlign(LEFT, BASELINE); }
-  } else {
-    stroke(17, alpha); const o = sin(step) * 1.5;
-    for (let i = -1; i <= 1; i++) line(i * 3 - o, -6, i * 3 + o, 6);
-    noStroke(); fill(17, alpha); ellipse(0, 0, 14, 5);
   }
   pop();
 }
 
 // ---------- 6. ACTIONS ----------
 function mousePressed(e) {
-  if (e && e.target && /^(INPUT|BUTTON|A)$/.test(e.target.tagName)) return;
+  if (e && e.target && (/^(INPUT|BUTTON|A)$/.test(e.target.tagName) || (e.target.closest && e.target.closest('[data-ui]')))) return;
   if (ant.carry) {                                       // put it down where the ant's head is
     const c = ant.carry, h = ant.head();
     const it = clean({ ...c, id: c.id || newId(), x: round(h.x), y: round(h.y), t: c.t || Date.now(), m: Date.now() });
@@ -425,7 +463,7 @@ function drawOthers() {
     const o = others[id];
     if (!inView(o.x, o.y)) continue;
     const it = o.h && items.get(o.h);
-    drawAnt(o.x, o.y, o.angle, o.step, it && it.img ? null : o.carry, 130);
+    drawAnt(o.x, o.y, o.angle, o.step, it && (it.img || it.full) ? null : o.carry, 130);
     if (it) drawCarried(it, o.x, o.y, o.angle, 130);
   }
 }
@@ -435,6 +473,49 @@ function drawCounter() {
   text(v ? 'plugin ' + v : 'no plugin', 12, 10);
   textAlign(RIGHT, TOP); text(n + (n > 1 ? ' ants here' : ' ant here'), width - 12, 10);
   textAlign(LEFT, BASELINE);
+}
+
+// ---------- 7b. A PHONE: a joystick, or the tilt of the phone ----------
+// (Phones cannot install the plugin: the nest is all there is. Tap anywhere with the free thumb to pick up and put down.)
+const ctl = { x: 0, y: 0 };                              // the direction the ant is asked to walk (-1..1)
+let tiltOn = false, tilt0 = null, tiltRaw = { b: 0, g: 0 };
+function makeTouchControls() {
+  const stick = document.getElementById('stick'), knob = stick.firstElementChild, btn = document.getElementById('tilt');
+  let pid = null;
+  const set = e => {
+    const r = stick.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2, R = r.width / 2 - 8;
+    let dx = e.clientX - cx, dy = e.clientY - cy; const m = Math.hypot(dx, dy) || 1, k = Math.min(1, m / R);
+    ctl.x = dx / m * k; ctl.y = dy / m * k;
+    knob.style.transform = 'translate(' + ctl.x * R + 'px,' + ctl.y * R + 'px)';
+  };
+  stick.addEventListener('pointerdown', e => { pid = e.pointerId; try { stick.setPointerCapture(pid); } catch (err) {} set(e); e.preventDefault(); });
+  stick.addEventListener('pointermove', e => { if (e.pointerId === pid) set(e); });
+  const end = e => { if (e.pointerId !== pid) return; pid = null; ctl.x = ctl.y = 0; knob.style.transform = ''; };
+  stick.addEventListener('pointerup', end); stick.addEventListener('pointercancel', end);
+  const orient = e => {                                  // the phone's tilt, turned into a direction (portrait or landscape)
+    if (e.beta == null || e.gamma == null) return;
+    tiltRaw = { b: e.beta, g: e.gamma };
+    if (!tilt0) tilt0 = { b: e.beta, g: e.gamma };      // the way you hold it when you turn tilt on is "flat"
+    const db = (e.beta - tilt0.b) / 22, dg = (e.gamma - tilt0.g) / 22, a = (screen.orientation && screen.orientation.angle) || 0;
+    let x = dg, y = db;
+    if (a === 90) { x = -db; y = dg; } else if (a === 270 || a === -90) { x = db; y = -dg; } else if (a === 180) { x = -dg; y = -db; }
+    const m = Math.hypot(x, y);
+    if (m < 0.15) { ctl.x = ctl.y = 0; return; }        // a little tilt is ignored
+    ctl.x = x / Math.max(1, m); ctl.y = y / Math.max(1, m);
+  };
+  const paint = () => { btn.textContent = tiltOn ? 'joystick' : 'tilt'; stick.style.display = tiltOn ? 'none' : 'block'; };
+  const turn = async on => {
+    if (on) {
+      try { if (window.DeviceOrientationEvent && DeviceOrientationEvent.requestPermission && (await DeviceOrientationEvent.requestPermission()) !== 'granted') { toast('tilt needs the permission to use the motion sensor'); return; } }
+      catch (err) { toast('tilt is not available here'); return; }
+      tilt0 = null; window.addEventListener('deviceorientation', orient); tiltOn = true;
+    } else { window.removeEventListener('deviceorientation', orient); tiltOn = false; ctl.x = ctl.y = 0; }
+    try { localStorage.setItem('antsCtl', tiltOn ? 'tilt' : 'stick'); } catch (err) {}
+    paint();
+  };
+  btn.addEventListener('click', () => turn(!tiltOn));
+  btn.style.display = window.DeviceOrientationEvent ? 'block' : 'none';
+  paint();                                               // (tilt is never turned on by itself: on an iPhone it needs a tap)
 }
 
 // ---------- 8. THE PLUGIN: a download offered on a computer (as a zip: no store needed) ----------

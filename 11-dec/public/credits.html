@@ -1,12 +1,11 @@
 <!DOCTYPE html>
-<html lang="en" data-ants-skip>
+<html lang="en" data-ants-credits>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ants Playing the Web — credits</title>
 <link rel="icon" href="data:,">
 <style>
-  html { background: #b9895f; }
   body { max-width: 640px; margin: 0 auto; padding: 56px 24px 80px; color: #3a1d0c; font: 15px/1.6 Helvetica, Arial, sans-serif; }
   h1 { font-size: 28px; margin: 0 0 4px; }
   h2 { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; margin: 36px 0 8px; color: #6b2f14; }
@@ -14,20 +13,26 @@
   ul { padding-left: 18px; margin: 0; }
   a { color: #6b2f14; }
   .back { display: inline-block; margin-bottom: 28px; font-size: 13px; }
+  html[data-ants-ext] .back { display: none; }   /* with the plugin on, the ants walk back through the hole in the corner */
+  .drawing { float: right; width: 120px; margin: 0 0 12px 18px; mix-blend-mode: multiply; }
   .sub { color: #5e3b2a; margin: 0 0 8px; }
   .todo { background: rgba(255,255,255,.35); padding: 0 4px; border-radius: 3px; }
   footer { margin-top: 48px; font-size: 12px; color: #5e3b2a; }
 </style>
+<script src="/soil.js"></script>
+<script>document.documentElement.style.background = '#b9895f url(' + makeSoil('#b9895f').toDataURL() + ')';</script>
 </head>
 <body>
 <a class="back" href="/" id="back">← back to the nest</a>
+<img class="drawing" src="/ant.png" alt="the charcoal ant, drawn by Nouria Da Ros">
 <h1>Ants Playing the Web</h1>
 <p class="sub">Credits</p>
 
 <h2>The project</h2>
 <p>Ants walk on the real web. Your ant takes the words and images of any site, carries them down a hole in the corner of the page and brings them to a shared nest, where everybody's ants meet, move each other's pieces and walk back to the sites the pieces came from.</p>
 <p>It started as a prototype of ants playing in the pages of the web, and grew into a plugin (the ants on the web) and a nest (the ants at home). The theme is <b>co-presence</b>: being on the same page as strangers, without a word, only through traces: a missing word, a block pushed to another place, a trail of footprints.</p>
-<p>What the plugin does: the ant follows your pointer, or goes eating by itself. It leaves a blank where it took a word or image. Pieces you put down on a page become blocks that every ant on that page can push and pick up again.</p>
+<p>What the plugin does: the ant follows your pointer, or goes eating by itself. One click takes a word or an image (it leaves a blank), one click puts it down. A piece put down on a page becomes a block that every ant on that page can push and pick up again. In the nest a piece is small while an ant carries it and gets its own size back when it is put down. Three resident ants bring a few words and pictures from news and art blogs every hour, so the nest is never empty.</p>
+<p>This page is a page of the web like any other: the ants can walk here and take its words and its drawing. The hole in the corner leads back to the nest. On a phone only the nest can be visited: the plugin needs a computer (Chrome, Edge, Brave or Opera).</p>
 
 <h2>Team</h2>
 <ul>
@@ -42,7 +47,7 @@
   <li><a href="https://p5js.org/">p5.js</a> 1.9.4 (LGPL), loaded from jsDelivr, draws the nest.</li>
   <li>Everything else is plain HTML, CSS and JavaScript. The server is plain <a href="https://nodejs.org/">Node.js</a>, with its own small WebSocket and zip code, and no dependencies.</li>
   <li>Type: Helvetica / Arial, whatever the visitor's system has. No font files are loaded.</li>
-  <li>The words and images in the nest belong to the sites they were taken from; each piece links back to its source.</li>
+  <li>The words and images in the nest belong to the sites they were taken from; each piece links back to its source. The resident ants read the public feeds of BBC News, The Guardian, NPR, Al Jazeera, Wired, The Verge, kottke.org, Boing Boing, Colossal, Hyperallergic and It's Nice That.</li>
   <li>Code written with help from <a href="https://claude.com/claude-code">Claude Code</a> (Anthropic).</li>
   <li><span class="todo">to complete: people who helped, texts and references that inspired the project</span></li>
 </ul>

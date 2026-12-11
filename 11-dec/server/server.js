@@ -10,6 +10,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
+const dns = require('dns').promises;
 
 const PORT = +process.env.PORT || 8080;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -17,7 +18,10 @@ const PUB = process.env.PUBLIC_DIR || path.join(__dirname, '..', 'public');
 const EXT = process.env.EXT_DIR || path.join(__dirname, '..', 'extension');
 const ADMIN_KEY = process.env.ADMIN_KEY || '';           // "clear all" in the nest needs ?admin=KEY (or a connection from this machine)
 const ITEMS_FILE = path.join(DATA_DIR, 'items.json');
+const IMG_DIR = path.join(DATA_DIR, 'img');
 const MAX_ITEMS = 1500, MAX_IMG = 400000, MAX_FRAME = 1 << 20, TTL = 10 * 60 * 1000;
+const MAX_UP = 8 * 1024 * 1024, MAX_DISK = 1.5 * 1024 * 1024 * 1024;       // one picture, and all the pictures together
+const FULL_OK = /^\/img\/[\w.-]{1,64}$/;
 
 const num = (v, a, b, d) => { v = +v; return Number.isFinite(v) ? Math.max(a, Math.min(b, v)) : d; };
 const ID_OK = /^[\w-]{1,64}$/, IMG_OK = /^data:image\/(png|jpeg|webp);base64,/;
@@ -29,14 +33,20 @@ function cleanItem(r) {
   const it = { id: r.id, kind: r.kind === 'image' ? 'image' : r.kind === 'word' ? 'word' : 'text',
     text: String(r.text || '').slice(0, 60), x: num(r.x, -1e6, 1e6, 0), y: num(r.y, -1e6, 1e6, 0), t: +r.t || Date.now(), m: +r.m || Date.now() };
   if (it.kind !== 'text') {
-    if (typeof r.img !== 'string' || !IMG_OK.test(r.img) || r.img.length > MAX_IMG) it.kind = 'text';
-    else { it.img = r.img; it.w = num(r.w, 2, 400, 20); it.h = num(r.h, 2, 400, 14); }
+    const okImg = typeof r.img === 'string' && IMG_OK.test(r.img) && r.img.length <= MAX_IMG;
+    const okFull = it.kind === 'image' && typeof r.full === 'string' && FULL_OK.test(r.full);
+    if (!okImg && !okFull) it.kind = 'text';
+    else {
+      if (okImg) it.img = r.img;
+      if (okFull) it.full = r.full;
+      it.w = num(r.w, 1, 20000, 20); it.h = num(r.h, 1, 20000, 14);
+    }
   }
   if (typeof r.src === 'string' && /^https?:\/\//.test(r.src)) it.src = r.src.slice(0, 2000);
   if (it.kind === 'text' && !it.text) return null;
   return it;
 }
-try { for (const r of JSON.parse(fs.readFileSync(ITEMS_FILE, 'utf8'))) { const it = cleanItem(r); if (it) items.set(it.id, it); } } catch (e) {}
+try { for (const r of JSON.parse(fs.readFileSync(ITEMS_FILE, 'utf8'))) { const it = cleanItem(r); if (it) { if (r.bot) { it.bot = true; it.exp = +r.exp || 0; } items.set(it.id, it); } } } catch (e) {}
 let saveTimer = null;
 function saveSoon() {
   if (saveTimer) return;
@@ -63,10 +73,13 @@ const ROOM_OK = /^(nest|w\/[a-z0-9]{1,12})$/;
 function cleanBlock(b) {
   if (!b || !ID_OK.test(b.id) || !b.c || typeof b.c !== 'object') return null;
   const c = { kind: b.c.kind === 'image' ? 'image' : b.c.kind === 'word' ? 'word' : 'text', text: String(b.c.text || '').slice(0, 60) };
-  if (b.c.img !== undefined) {
-    if (typeof b.c.img !== 'string' || !IMG_OK.test(b.c.img) || b.c.img.length > MAX_IMG) return null;
-    c.img = b.c.img; c.w = num(b.c.w, 2, 400, 20); c.h = num(b.c.h, 2, 400, 14);
-  } else if (!c.text) return null;
+  const okImg = typeof b.c.img === 'string' && IMG_OK.test(b.c.img) && b.c.img.length <= MAX_IMG;
+  const okFull = c.kind === 'image' && typeof b.c.full === 'string' && FULL_OK.test(b.c.full);
+  if (okImg || okFull) {
+    if (okImg) c.img = b.c.img;
+    if (okFull) c.full = b.c.full;
+    c.w = num(b.c.w, 1, 20000, 20); c.h = num(b.c.h, 1, 20000, 14);
+  } else if (b.c.img !== undefined || !c.text) return null;
   if (typeof b.c.src === 'string' && /^https?:\/\//.test(b.c.src)) c.src = b.c.src.slice(0, 2000);
   return { id: b.id, c, x: num(b.x, -1e6, 1e6, 0), y: num(b.y, -1e6, 1e6, 0), r: num(b.r, -10, 10, 0), t: Date.now() };
 }
@@ -219,6 +232,185 @@ function makeZip(origin) {
 const version = () => { try { return JSON.parse(fs.readFileSync(path.join(EXT, 'manifest.json'), 'utf8')).version; } catch (e) { return '0'; } };
 const originOf = req => process.env.PUBLIC_URL || ((req.headers['x-forwarded-proto'] || 'http') + '://' + req.headers.host);
 
+// ---------- pictures: the original pixels, kept as files ----------
+function dims(b) {                                       // [w, h, ext] of a png / jpeg / webp, or null
+  try {
+    if (b.length > 24 && b.readUInt32BE(0) === 0x89504e47) return [b.readUInt32BE(16), b.readUInt32BE(20), 'png'];
+    if (b.length > 4 && b[0] === 0xff && b[1] === 0xd8) {
+      let i = 2;
+      while (i + 9 < b.length) {
+        if (b[i] !== 0xff) { i++; continue; }
+        const m = b[i + 1];
+        if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return [b.readUInt16BE(i + 7), b.readUInt16BE(i + 5), 'jpg'];
+        i += 2 + b.readUInt16BE(i + 2);
+      }
+      return null;
+    }
+    if (b.length > 30 && b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP') {
+      const k = b.toString('ascii', 12, 16);
+      if (k === 'VP8 ') return [b.readUInt16LE(26) & 0x3fff, b.readUInt16LE(28) & 0x3fff, 'webp'];
+      if (k === 'VP8L') return [1 + (((b[22] & 0x3f) << 8) | b[21]), 1 + (((b[24] & 0xf) << 10) | (b[23] << 2) | ((b[22] & 0xc0) >> 6)), 'webp'];
+      if (k === 'VP8X') return [1 + b.readUIntLE(24, 3), 1 + b.readUIntLE(27, 3), 'webp'];
+    }
+  } catch (e) {}
+  return null;
+}
+let diskUsed = 0;
+function diskScan() { diskUsed = 0; try { for (const f of fs.readdirSync(IMG_DIR)) diskUsed += fs.statSync(path.join(IMG_DIR, f)).size; } catch (e) {} }
+function storeImage(buf) {                               // -> { full, w, h } or null
+  const d = dims(buf);
+  if (!d || !d[0] || !d[1] || d[0] > 20000 || d[1] > 20000 || buf.length > MAX_UP || diskUsed + buf.length > MAX_DISK) return null;
+  const name = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 24) + '.' + d[2], file = path.join(IMG_DIR, name);
+  try { fs.mkdirSync(IMG_DIR, { recursive: true }); if (!fs.existsSync(file)) { fs.writeFileSync(file, buf); diskUsed += buf.length; } else fs.utimesSync(file, new Date(), new Date()); }
+  catch (e) { return null; }
+  return { full: '/img/' + name, w: d[0], h: d[1] };
+}
+function gcImages() {                                    // pictures no piece or block refers to, older than a day, are deleted
+  const used = new Set();
+  for (const it of items.values()) if (it.full) used.add(path.basename(it.full));
+  for (const r of rooms.values()) for (const b of r.blocks.values()) if (b.c.full) used.add(path.basename(b.c.full));
+  try { for (const f of fs.readdirSync(IMG_DIR)) { const p = path.join(IMG_DIR, f); if (!used.has(f) && Date.now() - fs.statSync(p).mtimeMs > 24 * 3600 * 1000) fs.unlinkSync(p); } } catch (e) {}
+  diskScan();
+}
+diskScan();
+setInterval(gcImages, 3600 * 1000).unref();
+const upl = new Map();                                   // ip -> [times of uploads]
+function uploadOk(ip) {
+  const now = Date.now(), l = (upl.get(ip) || []).filter(t => now - t < 3600 * 1000);
+  if (l.length >= 60) { upl.set(ip, l); return false; }
+  l.push(now); upl.set(ip, l); return true;
+}
+
+// ---------- the three bots: resident ants that bring words and pictures from news and blog feeds ----------
+// Each bot brings 2 words and 2 pictures an hour; what it brings stays in the nest 3 hours, then goes (so the nest never fills up).
+// Every piece links to the article it came from. Only public pages are read (no private addresses), politely, with a timeout.
+const HOUR = +process.env.BOT_HOUR_MS || 3600 * 1000, LIFE = +process.env.BOT_LIFE_MS || 3 * 3600 * 1000;
+const FEEDS = (process.env.BOT_FEEDS ? process.env.BOT_FEEDS.split(',') : [
+  'https://feeds.bbci.co.uk/news/rss.xml', 'https://www.theguardian.com/world/rss', 'https://feeds.npr.org/1001/rss.xml',
+  'https://www.aljazeera.com/xml/rss/all.xml', 'https://www.wired.com/feed/rss', 'https://www.theverge.com/rss/index.xml',
+  'https://feeds.kottke.org/main', 'https://boingboing.net/feed', 'https://www.thisiscolossal.com/feed/',
+  'https://hyperallergic.com/feed/', 'https://www.itsnicethat.com/rss/']).map(x => x.trim()).filter(Boolean);
+const STOP = new Set('about after again also because been before being between both could does doing down during each from have having here into just like more most much must only other over said says same should since some such than that their them then there these they this those through under until very want were what when where which while will with would your says amid'.split(' '));
+const UA = 'AntsNestBot/1.0 (+https://ants.ichiokuberry.in; art project, reads public feeds)';
+
+function privateIp(ip) {
+  if (/^::ffff:/i.test(ip)) ip = ip.slice(7);
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) { const [a, b] = ip.split('.').map(Number); return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127); }
+  return ip === '::1' || ip === '::' || /^f[cd]/i.test(ip) || /^fe[89ab]/i.test(ip);
+}
+async function safeFetch(u, { maxBytes = 2e6, timeout = 9000, accept = '*/*' } = {}) {
+  let url = new URL(u);
+  for (let hop = 0; hop < 4; hop++) {
+    if (!/^https?:$/.test(url.protocol)) throw new Error('protocol');
+    if (!process.env.BOT_ALLOW_PRIVATE) for (const a of await dns.lookup(url.hostname, { all: true })) if (privateIp(a.address)) throw new Error('private address');
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), timeout);
+    try {
+      const r = await fetch(url, { redirect: 'manual', signal: ctl.signal, headers: { 'user-agent': UA, accept } });
+      if (r.status >= 300 && r.status < 400 && r.headers.get('location')) { url = new URL(r.headers.get('location'), url); continue; }
+      if (!r.ok) throw new Error('http ' + r.status);
+      const chunks = []; let n = 0;
+      for await (const c of r.body) { n += c.length; if (n > maxBytes) { ctl.abort(); throw new Error('too big'); } chunks.push(c); }
+      return { buf: Buffer.concat(chunks), type: r.headers.get('content-type') || '', url: url.href };
+    } finally { clearTimeout(timer); }
+  }
+  throw new Error('too many redirects');
+}
+const unesc = t => t.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/&#x([0-9a-f]+);/gi, (m, h) => String.fromCodePoint(parseInt(h, 16))).replace(/&#(\d+);/g, (m, d) => String.fromCodePoint(+d))
+  .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;|&#39;/g, "'").replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&');
+const tag = (x, n) => { const m = x.match(new RegExp('<' + n + '(?:\\s[^>]*)?>([\\s\\S]*?)</' + n + '>', 'i')); return m ? m[1] : ''; };
+function parseFeed(xml) {
+  const out = [];
+  for (const part of xml.split(/<item[\s>]|<entry[\s>]/i).slice(1, 40)) {
+    const title = unesc(tag(part, 'title')).replace(/<[^>]*>/g, '').trim();
+    let link = unesc(tag(part, 'link')).trim();
+    if (!/^https?:/.test(link)) { const m = part.match(/<link[^>]+href=["']([^"']+)["']/i); link = m ? unesc(m[1]) : ''; }
+    const body = unesc(tag(part, 'description') || tag(part, 'summary') || tag(part, 'content:encoded') || tag(part, 'content'));
+    let img = '';
+    const m = part.match(/<media:(?:content|thumbnail)[^>]+url=["']([^"']+)["']/i) || part.match(/<enclosure[^>]+type=["']image[^>]+url=["']([^"']+)["']/i)
+      || part.match(/<enclosure[^>]+url=["']([^"']+)["'][^>]+type=["']image/i) || body.match(/<img[^>]+src=["']([^"']+)["']/i);
+    if (m) img = unesc(m[1]);
+    if (/^https?:/.test(link) && title) out.push({ title, link, text: body.replace(/<[^>]*>/g, ' '), img: /^https?:/.test(img) ? img : '' });
+  }
+  return out;
+}
+async function feedItems() {                             // items of a random feed (others are tried when it fails)
+  const list = FEEDS.slice().sort(() => Math.random() - 0.5);
+  for (const f of list.slice(0, 4)) {
+    try { const r = await safeFetch(f, { maxBytes: 3e6, accept: 'application/rss+xml,application/atom+xml,text/xml,*/*' }); const it = parseFeed(r.buf.toString('utf8')); if (it.length) return it; }
+    catch (e) { console.log('bot: feed', f, e.message); }
+  }
+  return [];
+}
+const pickOne = a => a[Math.floor(Math.random() * a.length)];
+async function wordPiece() {
+  const items_ = await feedItems(); if (!items_.length) return null;
+  for (let k = 0; k < 8; k++) {
+    const a = pickOne(items_), words = (a.title + ' ' + a.text).match(/\p{L}[\p{L}'’-]*\p{L}/gu) || [];   // whole words only
+    const ok = words.filter(w => w.length >= 4 && w.length <= 14 && !STOP.has(w.toLowerCase()));
+    if (ok.length) return { kind: 'text', text: pickOne(ok), src: a.link };
+  }
+  return null;
+}
+async function imagePiece() {
+  const items_ = await feedItems(); if (!items_.length) return null;
+  for (const a of items_.sort(() => Math.random() - 0.5).slice(0, 6)) {
+    try {
+      let u = a.img;
+      if (!u) {                                          // no picture in the feed: the article's own preview picture
+        const r = await safeFetch(a.link, { maxBytes: 600000, accept: 'text/html' }), h = r.buf.toString('utf8');
+        const m = h.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) || h.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
+        if (!m) continue; u = new URL(unesc(m[1]), r.url).href;
+      }
+      const r = await safeFetch(u, { maxBytes: MAX_UP, accept: 'image/png,image/jpeg,image/webp' }), st = storeImage(r.buf);
+      if (st && st.w >= 80 && st.h >= 60) return { kind: 'image', full: st.full, w: st.w, h: st.h, text: '', src: a.link };
+    } catch (e) { console.log('bot: image', e.message); }
+  }
+  return null;
+}
+const bots = [1, 2, 3].map(i => ({ id: 'bot-' + i, x: (Math.random() - 0.5) * 600, y: (Math.random() - 0.5) * 600, a: Math.random() * 6.28, tx: 0, ty: 0, retarget: 0, jobs: [], carry: null, working: false, drop: null }));
+function planHour(b, from) {                             // 2 words and 2 pictures somewhere in the hour starting at `from`
+  for (const kind of ['word', 'word', 'image', 'image']) b.jobs.push({ kind, due: from + Math.random() * HOUR });
+}
+const t0 = Date.now();
+for (const b of bots) { planHour(b, t0); b.jobs.push({ kind: 'word', due: t0 + 20000 + Math.random() * 90000 }, { kind: 'image', due: t0 + 60000 + Math.random() * 120000 }); b.nextHour = t0 + HOUR; }
+function botSpot() { for (;;) { const a = Math.random() * 6.28, r = 90 + Math.random() * 700, x = Math.cos(a) * r, y = Math.sin(a) * r * 0.8; if (Math.hypot(x + 560, y + 340) > 90) return { x, y }; } }
+async function botJob(b, kind) {
+  b.working = true;
+  try {
+    const p = kind === 'word' ? await wordPiece() : await imagePiece();
+    if (p) { b.drop = botSpot(); b.piece = p; b.carry = p.kind === 'text' ? p.text : '▧'; }
+    else b.jobs.push({ kind, due: Date.now() + 5 * 60 * 1000 });   // nothing found: try again later
+  } catch (e) { console.log('bot job', e.message); b.jobs.push({ kind, due: Date.now() + 5 * 60 * 1000 }); }
+  b.working = false;
+}
+function botPlace(b) {
+  const p = b.piece, now = Date.now(), it = { id: b.id + '-' + now.toString(36), kind: p.kind, text: p.text || '', x: Math.round(b.x + Math.cos(b.a) * 9), y: Math.round(b.y + Math.sin(b.a) * 9), t: now, m: now, src: p.src, bot: true, exp: now + LIFE };
+  if (p.kind === 'image') { it.full = p.full; it.w = p.w; it.h = p.h; }
+  upsertItem(it); cast(room('nest'), { t: 'item', item: it });
+  b.piece = null; b.carry = null; b.drop = null;
+}
+setInterval(() => {                                      // ten times a second: walk, bring, put down
+  const now = Date.now(), r = room('nest');
+  for (const b of bots) {
+    if (now > b.nextHour) { planHour(b, b.nextHour); b.nextHour += HOUR; }
+    if (!b.working && !b.piece) { const i = b.jobs.findIndex(j => j.due <= now); if (i >= 0) botJob(b, b.jobs.splice(i, 1)[0].kind); }
+    let tx = b.tx, ty = b.ty;
+    if (b.drop) { tx = b.drop.x; ty = b.drop.y; }
+    else if (now > b.retarget || Math.hypot(tx - b.x, ty - b.y) < 12) { const s = botSpot(); b.tx = tx = s.x; b.ty = ty = s.y; b.retarget = now + 6000 + Math.random() * 9000; }
+    const d = Math.hypot(tx - b.x, ty - b.y);
+    if (b.drop && d < 14) { botPlace(b); continue; }
+    const want = Math.atan2(ty - b.y, tx - b.x); let da = want - b.a; da = Math.atan2(Math.sin(da), Math.cos(da));
+    b.a += da * 0.3;
+    const sp = b.working && !b.piece ? 0 : 5.5;           // it waits where it stands while it is fetching
+    b.x += Math.cos(b.a) * sp; b.y += Math.sin(b.a) * sp;
+    if (r.conns.size) cast(r, { t: 'state', id: b.id, x: Math.round(b.x), y: Math.round(b.y), a: Math.round(b.a * 100) / 100, c: b.carry });
+  }
+}, 100).unref();
+setInterval(() => {                                      // what the bots brought goes after 3 hours
+  const now = Date.now(), r = room('nest');
+  for (const [id, it] of items) if (it.bot && it.exp && it.exp < now) { items.delete(id); saveSoon(); cast(r, { t: 'del', id }); }
+}, 30000).unref();
+
 // ---------- pages ----------
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
 const server = http.createServer((req, res) => {
@@ -228,6 +420,23 @@ const server = http.createServer((req, res) => {
     const z = makeZip(originOf(req));
     res.writeHead(200, { 'content-type': 'application/zip', 'content-disposition': 'attachment; filename="ants-extension-' + version() + '.zip"', 'content-length': z.length, 'cache-control': 'no-store' });
     return res.end(z);
+  }
+  if (u.pathname === '/api/img' && req.method === 'POST') {
+    const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(), cors = { 'access-control-allow-origin': '*', 'content-type': 'application/json' };
+    if (!uploadOk(ip)) { res.writeHead(429, cors); return res.end('{"error":"slow down"}'); }
+    const chunks = []; let n = 0, dead = false;
+    req.on('data', c => { n += c.length; if (n > MAX_UP) { dead = true; res.writeHead(413, cors); res.end('{"error":"too big"}'); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => { if (dead) return; const st = storeImage(Buffer.concat(chunks)); res.writeHead(st ? 200 : 400, cors); res.end(JSON.stringify(st || { error: 'not a usable picture' })); });
+    return;
+  }
+  if (u.pathname === '/api/img') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST', 'access-control-allow-headers': '*' }); return res.end(); }
+  if (u.pathname.startsWith('/img/')) {
+    const f = path.join(IMG_DIR, path.basename(u.pathname));
+    return fs.readFile(f, (e, data) => {
+      if (e) { res.writeHead(404); return res.end(); }
+      res.writeHead(200, { 'content-type': { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' }[path.extname(f).slice(1)] || 'application/octet-stream', 'cache-control': 'public, max-age=31536000, immutable', 'access-control-allow-origin': '*' });
+      res.end(data);
+    });
   }
   let p = decodeURIComponent(u.pathname);
   if (p === '/') p = '/index.html'; else if (p === '/credits') p = '/credits.html';
