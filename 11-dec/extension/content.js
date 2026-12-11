@@ -281,7 +281,7 @@ function takeWord(h) {                                   // a word with its look
   const o = offsetOf(h.node, h.s), b = h.rect;
   hover = null; busy = true;
   const rect = { x: b.left - 3, y: b.top - 2, w: b.width + 6, h: b.height + 4 };
-  cut({ rect, k: 2 }).then(c => c || drawnWord(h, rect)).then(c => {   // a photo of the word, or else the word redrawn in its own style
+  (plainLook(h.node.parentElement) ? drawnWord(h, rect) : cut({ rect, k: 2 }).then(c => c || drawnWord(h, rect))).then(c => {   // plain text: redrawn at once (no screenshot, the ant stays, no flicker); fancy text: a photo of it
     hide(h.node, h.s, h.e - h.s);
     setCarry({ kind: c ? 'word' : 'text', text: h.text, ...(c || {}), src: location.href });
     takenHere = true;
@@ -310,6 +310,15 @@ function takeShape() {                                   // the whole image, wit
       if (src && typeof src === 'string') pub('takeimg', { s: src });
     });
 }
+function plainLook(el) {                                 // ordinary text: one colour, no shadow, stroke, gradient, filter or picture behind it
+  try {
+    const cs = getComputedStyle(el);
+    if (cs.textShadow !== 'none' || cs.filter !== 'none' || parseFloat(cs.webkitTextStrokeWidth) > 0 || /rgba\(.*,\s*0\)|transparent/.test(cs.color)) return false;
+    if (cs.webkitBackgroundClip === 'text' || cs.backgroundClip === 'text') return false;
+    for (let e = el, i = 0; e && e !== document.documentElement && i < 5; e = e.parentElement, i++) if (getComputedStyle(e).backgroundImage !== 'none') return false;
+    return true;
+  } catch (e) { return false; }
+}
 async function drawnWord(h, r) {                         // without a photo: the word drawn again with its font, size, colour and background
   try {
     const el = h.node.parentElement, cs = getComputedStyle(el);
@@ -318,7 +327,9 @@ async function drawnWord(h, r) {                         // without a photo: the
     const k = 2, c = new OffscreenCanvas(Math.round(r.w * k), Math.round(r.h * k)), x = c.getContext('2d');
     x.scale(k, k); x.fillStyle = bg || '#ffffff'; x.fillRect(0, 0, r.w, r.h);
     x.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`; x.fillStyle = cs.color; x.textBaseline = 'middle';
-    x.fillText(h.text, 3, r.h / 2 + 0.5);
+    if (cs.letterSpacing && cs.letterSpacing !== 'normal') try { x.letterSpacing = cs.letterSpacing; } catch (e) {}
+    const tt = cs.textTransform, txt = tt === 'uppercase' ? h.text.toUpperCase() : tt === 'lowercase' ? h.text.toLowerCase() : tt === 'capitalize' ? h.text.replace(/^./, m => m.toUpperCase()) : h.text;
+    x.fillText(txt, 3, r.h / 2 + 0.5);
     const blob = await c.convertToBlob({ type: 'image/webp', quality: 0.85 });
     const img = await new Promise(res => { const f = new FileReader(); f.onload = () => res(f.result); f.readAsDataURL(blob); });
     return { img, w: Math.round(r.w), h: Math.round(r.h) };
@@ -479,13 +490,14 @@ function connectNet() {
     else if (m.t === 'bmove') { const b = blocks.get(m.id); if (b) { b.tx = m.x; b.ty = m.y; b.tr = m.r; } }
     else if (m.t === 'unblock') { const b = blocks.get(m.id); if (b) { puff(b.x, b.y, 3); blocks.delete(m.id); } }
     else if (m.t === 'state') {
-      const o = others[m.id] || (others[m.id] = { x: m.x, y: m.y, a: m.a, step: 0 });
-      Object.assign(o, { tx: m.x, ty: m.y, ta: m.a, c: m.c, last: Date.now() });
+      const o = others[m.id] || (others[m.id] = { x: m.x, y: m.y, a: m.a, step: 0, buf: [] });
+      o.buf.push({ t: performance.now(), x: m.x, y: m.y, a: m.a }); if (o.buf.length > 12) o.buf.shift();
+      Object.assign(o, { c: m.c, last: Date.now() });
     }
   };
 }
 function pub(t, data) { if (ws && wsOpen) ws.send(JSON.stringify({ t, ...data })); }
-setInterval(() => { if (on && cfg.share) pub('state', { x: Math.round(ant.x + scrollX), y: Math.round(ant.y + scrollY), a: Math.round(ant.a * 100) / 100, c: label(carry) }); }, 100);
+setInterval(() => { if (on && cfg.share) pub('state', { x: Math.round(ant.x + scrollX), y: Math.round(ant.y + scrollY), a: Math.round(ant.a * 100) / 100, c: label(carry) }); }, 50);
 addEventListener('pagehide', () => { try { ws && ws.close(); } catch (e) {} });
 
 // ---------- EATING BY ITSELF (mode "auto") ----------
@@ -544,8 +556,10 @@ function autoTarget() {                                  // where the ant walks 
 }
 
 // ---------- every frame ----------
+let lastF = performance.now(), dt = 1, stillAt = { x: 0, y: 0 };
 function frame() {
   requestAnimationFrame(frame);
+  const nowF = performance.now(); dt = Math.min(3, Math.max(0.25, (nowF - lastF) / 16.667)); lastF = nowF;   // movement by time: the same on every screen
   g.clearRect(0, 0, VW, VH);
   if (!on) return;
   const manual = steering(), px0 = ant.x, py0 = ant.y;
@@ -553,12 +567,15 @@ function frame() {
   if (manual) tgt = { x: mx, y: my }; else if (document.visibilityState === 'visible') tgt = autoTarget();
   if (tgt) {
     const d = Math.hypot(tgt.x - ant.x, tgt.y - ant.y);
-    if (d > 3) {
+    const hh = headOf(), dh = Math.hypot(hh.x - tgt.x, hh.y - tgt.y);   // measured from the head: it comes to rest with its head on the pointer
+    if (manual) { if (ant.go ? dh < 5 : dh > 12) ant.go = !ant.go; } else ant.go = d > 3;   // follows from 12 px away and stops at 5: a trembling hand does not move (or turn) the ant
+    if (ant.go) {
       const t = Math.atan2(tgt.y - ant.y, tgt.x - ant.x);
-      ant.a += Math.atan2(Math.sin(t - ant.a), Math.cos(t - ant.a)) * 0.25;
+      ant.a += Math.atan2(Math.sin(t - ant.a), Math.cos(t - ant.a)) * (1 - Math.pow(0.75, dt));
       let sp = manual ? (turbo ? Math.min(d * 0.3, 11) : Math.min(d * 0.08, 3)) : Math.min(2.2, d * 0.12 + 0.6);   // turbo: catches the pointer almost at once
       sp *= SPD();
       if (pushing) sp *= 0.6;                            // pushing a piece is slower
+      sp = Math.min(sp * dt, d);
       ant.x += Math.cos(ant.a) * sp; ant.y += Math.sin(ant.a) * sp; ant.step += sp * 0.5;
     }
   }
@@ -572,8 +589,8 @@ function frame() {
   stepBlocks();
   if (cfg.takeClicks === 0 && manual && !carry && !busy && (hover || shape)) {   // "hold still": the ant takes what it stands on after a second
     const now = performance.now(), k = hover ? hover.text + Math.round(hover.rect.left) + Math.round(hover.rect.top) : shape.el;
-    if (stillKey !== k) { stillKey = k; stillT = now; }
-    if (ant.moved > 0.3) stillT = now;
+    if (stillKey !== k) { stillKey = k; stillT = now; stillAt = { x: hd.x, y: hd.y }; }
+    if (Math.hypot(hd.x - stillAt.x, hd.y - stillAt.y) > 14) { stillT = now; stillAt = { x: hd.x, y: hd.y }; }   // a trembling hand is fine: only leaving a small circle starts over
     const p = Math.min(1, (now - stillT) / 1000);
     g.lineWidth = 2.5; g.lineCap = 'round'; g.strokeStyle = 'rgba(122,46,18,0.25)'; g.beginPath(); g.arc(hd.x, hd.y - 24, 8, 0, 7); g.stroke();
     g.strokeStyle = '#7a2e12'; g.beginPath(); g.arc(hd.x, hd.y - 24, 8, -Math.PI / 2, -Math.PI / 2 + p * Math.PI * 2); g.stroke();
@@ -598,9 +615,12 @@ function frame() {
   for (const id in others) {                             // the others glide towards their last position
     const o = others[id];
     if (Date.now() - o.last > 5000) { delete others[id]; continue; }
-    const nx = o.x + (o.tx - o.x) * 0.2, ny = o.y + (o.ty - o.y) * 0.2;
-    o.step += Math.hypot(nx - o.x, ny - o.y) * 0.5; o.x = nx; o.y = ny;
-    o.a += Math.atan2(Math.sin(o.ta - o.a), Math.cos(o.ta - o.a)) * 0.2;
+    const rt = performance.now() - 110, bf = o.buf; let i = 0;   // shown a little in the past, gliding between two real positions
+    while (i + 1 < bf.length && bf[i + 1].t <= rt) i++;
+    const p = bf[i], q = bf[i + 1]; let nx = p.x, ny = p.y, na = p.a;
+    if (q && rt > p.t) { const f = Math.min(1, (rt - p.t) / Math.max(1, q.t - p.t)); nx = p.x + (q.x - p.x) * f; ny = p.y + (q.y - p.y) * f; na = p.a + Math.atan2(Math.sin(q.a - p.a), Math.cos(q.a - p.a)) * f; }
+    if (i > 0) bf.splice(0, i);
+    o.step += Math.hypot(nx - o.x, ny - o.y) * 0.5; o.x = nx; o.y = ny; o.a = na;
     if (cfg.ghosts !== false) drawAnt(o.x - scrollX, o.y - scrollY, o.a, o.step, o.c, 0.5, 0);
   }
   if (hover) {                                           // underline the word that can be taken

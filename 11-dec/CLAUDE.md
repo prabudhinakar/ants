@@ -12,7 +12,7 @@ Live: https://ants.ichiokuberry.in (haki VPS, `~/ants`, docker `ants-ants-1`, vo
   Env: `PORT, DATA_DIR, PUBLIC_URL, ADMIN_KEY, BOT_FEEDS (comma list), BOT_HOUR_MS, BOT_LIFE_MS, BOT_ALLOW_PRIVATE (tests only)`.
 - `public/index.html` — the nest (p5.js from jsDelivr). `public/soil.js` — soil texture tile (also used by `credits.html`). `public/ant.png` — small ant drawing.
 - `public/credits.html` — credits sub-page. A page of the web like any other for the plugin (`data-ants-credits`): ants walk there, take its words and drawing, the corner hole leads back to the nest.
-- `extension/` — MV3 plugin v1.1: `content.js` (ant, taking, blocks, auto mode, relay), `bg.js` (tabs, screenshots, picture upload), `popup.*` (controller), `defaults.js` (settings), `config.js`.
+- `extension/` — MV3 plugin v1.2: `content.js` (ant, taking, blocks, auto mode, relay), `bg.js` (tabs, screenshots, picture upload), `popup.*` (controller), `defaults.js` (settings), `config.js`.
 - `deploy/`, `Dockerfile` — Caddy → container, volume `ants_data`.
 
 ## Agreed design
@@ -20,7 +20,13 @@ Live: https://ants.ichiokuberry.in (haki VPS, `~/ants`, docker `ants-ants-1`, vo
 - One click takes, one click drops (a click on a link/button still works while carrying), one click picks a block up again. Auto mode: the ant picks a visible word/image, takes it, carries it to the hole; a piece it arrived with is first put down on the page.
 - Pieces put down on a page are **blocks** (the ant pushes them; they slide, turn, stop against each other; shared with every ant on the page, 10 min).
 - **Images keep their original pixels** (file on the server, 8 MB max). While carried they are small (preview); when put down in the nest they get their original size back. Words are cut at their real size, 2x sharp. Blocks on sites stay at carrying size.
-- **Nest**: soil texture, ant always charcoal, no white edges. Standing **still** on a piece for 1 s (ring above the head fills) opens its site; moving resets it. Footprints as traces (fade 10 min). The **web hole shows only when the plugin is present**; the credits hole always.
+- **Nest**: soil texture, ant always charcoal, no white edges. Standing **still** on a piece for 1 s (ring above the head fills) opens its site; moving resets it. Footprints (stride 20 px, max 1500, fade in 3 min, one fill per print). The **web hole shows only when the plugin is present**; the credits hole always.
+- **Smoothness**: all movement is by time (dt), others' positions are sent 20x/s and shown ~110 ms late, interpolated; camera unrounded; image shadow is a cheap rect; originals load quietly near the ant (decode, preview stays until ready).
+- **Shift** eases the nest view out to 60% (half-life 150 ms); release eases back. On phones: stick pushed to the end.
+- **Holes**: no piece within 150 px of a hole (client pushes a placed piece out; server `clearOfHoles` enforces it for every piece, bots included).
+- **Stillness**: the ant walks when the pointer is >12 px from its head and stops at 5; the 1 s timer restarts only if the head leaves a 14 px circle. Without the plugin the site opens in the same tab (Back restores the ant, `sessionStorage.antsAt`).
+- Taking plain words redraws them at once (no screenshot, no flicker); fancy text (shadow, gradient, picture behind) still uses the screenshot.
+- **Popup**: black and white, minimal.
 - **Phones** (coarse pointer): nest only, joystick (default) or tilt; tap anywhere picks up / puts down. No plugin on phones, no web hole.
 - Ant on a site: no glow, faint soft shadow. No stand-in ant is drawn while the real drawing loads.
 - Leaving the nest through a hole with a piece deletes it from the nest (it travels with the ant). The ant comes out ~70 px from the hole and the hole stays shut for ~2 s.

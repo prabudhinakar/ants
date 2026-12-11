@@ -28,6 +28,21 @@ const ID_OK = /^[\w-]{1,64}$/, IMG_OK = /^data:image\/(png|jpeg|webp);base64,/;
 
 // ---------- pieces of the nest ----------
 const items = new Map();                                 // id -> piece
+// no piece lies within 150 px of a hole (the ant needs room to walk in): a piece there is pushed out, away from the hole
+const HOLES = [{ x: 0, y: 0 }, { x: -560, y: -340 }], CLEAR = 150;
+function clearOfHoles(it) {
+  const w = it.kind === 'text' ? Math.max(20, it.text.length * 6.2 + 4) : it.w, h = it.kind === 'text' ? 14 : it.h;
+  let x = it.x, y = it.y;
+  for (let pass = 0; pass < 2; pass++) for (const H of HOLES) {
+    for (let n = 0; n < 600; n++) {
+      if (Math.hypot(Math.max(Math.abs(x - H.x) - w / 2, 0), Math.max(Math.abs(y - H.y) - h / 2, 0)) >= CLEAR) break;
+      let dx = x - H.x, dy = y - H.y; const m = Math.hypot(dx, dy);
+      if (m < 1) { dx = 0; dy = 1; }
+      x += dx / (m < 1 ? 1 : m) * 5; y += dy / (m < 1 ? 1 : m) * 5;
+    }
+  }
+  it.x = Math.round(x); it.y = Math.round(y);
+}
 function cleanItem(r) {
   if (!r || typeof r !== 'object' || !ID_OK.test(r.id) || !isFinite(r.x) || !isFinite(r.y)) return null;
   const it = { id: r.id, kind: r.kind === 'image' ? 'image' : r.kind === 'word' ? 'word' : 'text',
@@ -44,6 +59,7 @@ function cleanItem(r) {
   }
   if (typeof r.src === 'string' && /^https?:\/\//.test(r.src)) it.src = r.src.slice(0, 2000);
   if (it.kind === 'text' && !it.text) return null;
+  clearOfHoles(it);
   return it;
 }
 try { for (const r of JSON.parse(fs.readFileSync(ITEMS_FILE, 'utf8'))) { const it = cleanItem(r); if (it) { if (r.bot) { it.bot = true; it.exp = +r.exp || 0; } items.set(it.id, it); } } } catch (e) {}
@@ -373,7 +389,7 @@ function planHour(b, from) {                             // 2 words and 2 pictur
 }
 const t0 = Date.now();
 for (const b of bots) { planHour(b, t0); b.jobs.push({ kind: 'word', due: t0 + 20000 + Math.random() * 90000 }, { kind: 'image', due: t0 + 60000 + Math.random() * 120000 }); b.nextHour = t0 + HOUR; }
-function botSpot() { for (;;) { const a = Math.random() * 6.28, r = 90 + Math.random() * 700, x = Math.cos(a) * r, y = Math.sin(a) * r * 0.8; if (Math.hypot(x + 560, y + 340) > 90) return { x, y }; } }
+function botSpot() { for (;;) { const a = Math.random() * 6.28, r = 190 + Math.random() * 650, x = Math.cos(a) * r, y = Math.sin(a) * r * 0.8; if (Math.hypot(x + 560, y + 340) > 200) return { x, y }; } }
 async function botJob(b, kind) {
   b.working = true;
   try {
@@ -389,7 +405,7 @@ function botPlace(b) {
   upsertItem(it); cast(room('nest'), { t: 'item', item: it });
   b.piece = null; b.carry = null; b.drop = null;
 }
-setInterval(() => {                                      // ten times a second: walk, bring, put down
+setInterval(() => {                                      // twenty times a second: walk, bring, put down
   const now = Date.now(), r = room('nest');
   for (const b of bots) {
     if (now > b.nextHour) { planHour(b, b.nextHour); b.nextHour += HOUR; }
@@ -400,12 +416,12 @@ setInterval(() => {                                      // ten times a second: 
     const d = Math.hypot(tx - b.x, ty - b.y);
     if (b.drop && d < 14) { botPlace(b); continue; }
     const want = Math.atan2(ty - b.y, tx - b.x); let da = want - b.a; da = Math.atan2(Math.sin(da), Math.cos(da));
-    b.a += da * 0.3;
-    const sp = b.working && !b.piece ? 0 : 5.5;           // it waits where it stands while it is fetching
+    b.a += da * 0.16;
+    const sp = b.working && !b.piece ? 0 : 2.75;           // it waits where it stands while it is fetching
     b.x += Math.cos(b.a) * sp; b.y += Math.sin(b.a) * sp;
     if (r.conns.size) cast(r, { t: 'state', id: b.id, x: Math.round(b.x), y: Math.round(b.y), a: Math.round(b.a * 100) / 100, c: b.carry });
   }
-}, 100).unref();
+}, 50).unref();
 setInterval(() => {                                      // what the bots brought goes after 3 hours
   const now = Date.now(), r = room('nest');
   for (const [id, it] of items) if (it.bot && it.exp && it.exp < now) { items.delete(id); saveSoon(); cast(r, { t: 'del', id }); }

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Ants Playing the Web",
-  "version": "1.1",
+  "version": "1.2",
   "description": "Your ant walks on the real web, takes words and images, and carries them to the shared nest. The hole in the corner of every page leads back.",
   "background": {
     "service_worker": "bg.js"

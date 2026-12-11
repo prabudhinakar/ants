@@ -2,31 +2,31 @@
 <html><head><meta charset="utf-8">
 <style>
   * { box-sizing: border-box; }
-  body { width: 300px; margin: 0; padding: 14px; background: #b9895f; color: #3a1d0c; font: 12px/1.35 Helvetica, Arial, sans-serif; -webkit-user-select: none; user-select: none; }
+  body { width: 300px; margin: 0; padding: 16px; background: #fff; color: #111; font: 12px/1.35 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; -webkit-user-select: none; user-select: none; }
   .top { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
-  #power { width: 52px; height: 52px; border-radius: 50%; border: 0; cursor: pointer; background: #3a1d0c; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px rgba(0,0,0,.3); }
-  #power.off { background: #8c7560; }
-  .top b { font-size: 15px; display: block; }
-  #status { color: #5e3b2a; font-size: 11px; }
+  #power { width: 46px; height: 46px; border-radius: 50%; border: 1.5px solid #111; cursor: pointer; background: #111; display: flex; align-items: center; justify-content: center; padding: 0; }
+  #power svg { stroke: #fff; } #power.off { background: #fff; } #power.off svg { stroke: #111; }
+  .top b { font-size: 15px; display: block; font-weight: 600; }
+  #status { color: #777; font-size: 11px; }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 0; }
   .row > span { white-space: nowrap; }
-  .seg { display: flex; background: rgba(58,29,12,.14); border-radius: 8px; padding: 2px; }
-  .seg button { border: 0; background: none; padding: 4px 8px; border-radius: 6px; cursor: pointer; font: inherit; color: inherit; white-space: nowrap; }
-  .seg button.on { background: #3a1d0c; color: #f6dfd2; }
-  .tg { position: relative; width: 34px; height: 20px; border-radius: 10px; background: rgba(58,29,12,.25); cursor: pointer; flex: none; transition: background .15s; }
-  .tg::after { content: ''; position: absolute; left: 2px; top: 2px; width: 16px; height: 16px; border-radius: 50%; background: #f6dfd2; transition: left .15s; }
-  .tg.on { background: #3a1d0c; } .tg.on::after { left: 16px; }
-  hr { border: 0; border-top: 1px solid rgba(58,29,12,.22); margin: 8px 0; }
+  .seg { display: flex; border: 1px solid #111; border-radius: 7px; padding: 1px; }
+  .seg button { border: 0; background: none; padding: 3px 8px; border-radius: 5px; cursor: pointer; font: inherit; color: #111; white-space: nowrap; }
+  .seg button.on { background: #111; color: #fff; }
+  .tg { position: relative; width: 32px; height: 18px; border-radius: 9px; background: #ddd; cursor: pointer; flex: none; transition: background .15s; }
+  .tg::after { content: ''; position: absolute; left: 2px; top: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: left .15s; }
+  .tg.on { background: #111; } .tg.on::after { left: 16px; }
+  hr { border: 0; border-top: 1px solid #e4e4e4; margin: 8px 0; }
   .corner { display: grid; grid-template-columns: 16px 16px; gap: 3px; }
-  .corner i { width: 16px; height: 12px; border-radius: 3px; background: rgba(58,29,12,.22); cursor: pointer; }
-  .corner i.on { background: #3a1d0c; }
-  details summary { cursor: pointer; color: #5e3b2a; padding: 4px 0; }
-  input[type=text] { width: 100%; padding: 5px 7px; border: 1px solid #5e3b2a; border-radius: 6px; background: rgba(255,255,255,.5); font: 11px Helvetica, Arial, sans-serif; }
-  .foot { display: flex; justify-content: space-between; margin-top: 8px; font-size: 10px; color: #5e3b2a; }
-  a { color: #6b2f14; } .small { font-size: 10px; color: #5e3b2a; }
+  .corner i { width: 16px; height: 12px; border-radius: 2px; border: 1px solid #bbb; cursor: pointer; }
+  .corner i.on { background: #111; border-color: #111; }
+  details summary { cursor: pointer; color: #777; padding: 4px 0; }
+  input[type=text] { width: 100%; padding: 5px 7px; border: 1px solid #bbb; border-radius: 6px; background: #fff; color: #111; font: 11px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+  .foot { display: flex; justify-content: space-between; margin-top: 8px; font-size: 10px; color: #777; }
+  a { color: #111; } .small { font-size: 10px; color: #777; }
 </style></head>
 <body>
-  <div class="top"><button id="power" title="ants on / off"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#f6dfd2" stroke-width="2.4" stroke-linecap="round"><path d="M12 3v8"/><path d="M6.3 6.6a8 8 0 1 0 11.4 0"/></svg></button><div><b>Ants</b><span id="status"></span></div></div>
+  <div class="top"><button id="power" title="ants on / off"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"><path d="M12 3v8"/><path d="M6.3 6.6a8 8 0 1 0 11.4 0"/></svg></button><div><b>Ants</b><span id="status"></span></div></div>
   <div class="row"><span id="siteLabel">Off on this site</span><div class="tg" id="site"></div></div>
   <hr>
   <div class="row"><span>Move</span><div class="seg" data-key="mode"><button data-v="follow">Follow cursor</button><button data-v="auto">Automatic</button></div></div>
